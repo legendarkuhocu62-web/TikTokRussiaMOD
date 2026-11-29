@@ -54,6 +54,8 @@
           if (e.candidate) post({ k: 'rtc', type: 'ice', data: e.candidate.toJSON ? e.candidate.toJSON() : e.candidate });
         };
         pc.ontrack = function (e) {
+          e.track.onmute = function () { show('Ждём, пока главный продолжит…'); };
+          e.track.onunmute = function () { msg.style.display = 'none'; };
           if (v.srcObject !== e.streams[0]) v.srcObject = e.streams[0];
           v.muted = false;
           v.play().catch(function () {});
@@ -86,6 +88,9 @@
       } else if (m.type === 'ice') {
         if (pc && remoteSet) { try { await pc.addIceCandidate(m.data); } catch (e) {} }
         else pending.push(m.data);
+      } else if (m.type === 'busy') {
+        // главный перешёл на другую страницу: не держим на экране застывший кадр
+        show('Главный выбирает видео…');
       } else if (m.type === 'nostream') {
         // у главного ещё нет готового видео: ждём и просим снова (до ~30 секунд)
         nostream++;

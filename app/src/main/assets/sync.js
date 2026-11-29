@@ -13,6 +13,13 @@
     { urls: 'turns:openrelay.metered.ca:443?transport=tcp', username: 'openrelayproject', credential: 'openrelayproject' }
   ];
   var peers = {};          // id зрителя -> { pc, senders, pending }
+  var QUAL = {
+    high:   { w: 1280, h: 720, br: 2500000, fps: 30 },
+    medium: { w: 854,  h: 480, br: 1200000, fps: 24 },
+    low:    { w: 640,  h: 360, br: 700000,  fps: 20 }
+  };
+  var curQ = 'high';
+  var joins = {};          // id зрителя -> { n, t }: сколько раз просил подключиться
   var capVideo = null, capStream = null;
 
   function post(o) {
@@ -47,6 +54,7 @@
       var sc = a;
       if (!v.paused && !v.ended && v.readyState >= 2) sc += 1e9;
       else if (v.currentTime > 0) sc += 1e6;
+      else if (v.readyState >= 2 || v.videoWidth > 0) sc += 1e4;
       if (sc > bs) { bs = sc; best = v; }
     }
     return best;
@@ -56,13 +64,19 @@
     for (var i = 0; i < fr.length; i++) { try { fr[i].contentWindow.postMessage(msg, '*'); } catch (e) {} }
   }
 
+  // Один захват на видео: его же использует и проверка «можно ли снять картинку» (дорожки не останавливаем).
+  function captureOf(v) {
+    if (v === capVideo && capStream) return capStream;
+    var st = v.captureStream(); // может бросить SecurityError для видео с чужого сервера
+    capVideo = v;
+    capStream = st;
+    return st;
+  }
+  window.__coCapture = captureOf;
   function getCapture() {
     var v = mainVideo();
     if (!v || !v.captureStream) return null;
-    if (v === capVideo && capStream) return capStream;
-    capVideo = v;
-    try { capStream = v.captureStream(); } catch (e) { capStream = null; }
-    return capStream;
+    try { return captureOf(v); } catch (e) { capVideo = null; capStream = null; return null; }
   }
 
   function attach(entry) {
@@ -78,18 +92,34 @@
   }
 
   function tune(entry) {
+    var q = QUAL[curQ] || QUAL.high;
     try {
       entry.pc.getSenders().forEach(function (sd) {
         if (!sd.track || sd.track.kind !== 'video') return;
         var p = sd.getParameters();
         if (!p.encodings || !p.encodings.length) p.encodings = [{}];
-        p.encodings[0].maxBitrate = 1200000;
-        p.encodings[0].maxFramerate = 24;
-        var vw = (capVideo && capVideo.videoWidth) || 854, vh = (capVideo && capVideo.videoHeight) || 480;
-        var scale = Math.max(1, vw / 854, vh / 480);
-        if (scale > 1) p.encodings[0].scaleResolutionDownBy = scale;
+        p.encodings[0].maxBitrate = q.br;
+        p.encodings[0].maxFramerate = q.fps;
+        var vw = (capVideo && capVideo.videoWidth) || q.w, vh = (capVideo && capVideo.videoHeight) || q.h;
+        var scale = Math.max(1, vw / q.w, vh / q.h);
+        p.encodings[0].scaleResolutionDownBy = scale;
         sd.setParameters(p).catch(function () {});
-        try { sd.track.contentHint = 'motion'; } catch (e) {}
+      });
+    } catch (e) {}
+  }
+
+  // Аппаратный H.264 сильно легче для телефона главного, чем программный VP8.
+  function preferH264(pc) {
+    try {
+      var caps = RTCRtpSender.getCapabilities('video');
+      if (!caps || !caps.codecs) return;
+      var h264 = caps.codecs.filter(function (c) { return /h264/i.test(c.mimeType); });
+      if (!h264.length) return;
+      var rest = caps.codecs.filter(function (c) { return !/h264/i.test(c.mimeType); });
+      pc.getTransceivers().forEach(function (tr) {
+        if (tr.sender && tr.sender.track && tr.sender.track.kind === 'video' && tr.setCodecPreferences) {
+          tr.setCodecPreferences(h264.concat(rest));
+        }
       });
     } catch (e) {}
   }
@@ -106,7 +136,7 @@
     list.forEach(function (c) { entry.pc.addIceCandidate(c).catch(function () {}); });
   }
 
-  async function startFor(id) {
+  async function startFor(id, useH264) {
     stop(id);
     var pc = new RTCPeerConnection({ iceServers: ICE });
     var entry = { pc: pc, senders: {}, pending: [], remote: false };
@@ -120,6 +150,7 @@
       post({ k: 'rtc', to: id, type: 'nostream' });
       return;
     }
+    if (useH264) preferH264(pc);
     var offer = await pc.createOffer();
     await pc.setLocalDescription(offer);
     tune(entry);
@@ -129,7 +160,15 @@
   function handleRtc(m) {
     if (!m) return;
     if (m.type === 'join') {
-      if (mainVideo()) startFor(m.from).catch(function () {});
+      if (m.q && QUAL[m.q]) curQ = m.q;
+      // если зритель просит снова в течение 25 секунд, значит прошлая попытка не удалась: пробуем без H.264
+      var j = joins[m.from] || { n: 0, t: 0 };
+      if (Date.now() - j.t > 25000) j.n = 0;
+      j.n++; j.t = Date.now(); joins[m.from] = j;
+      if (mainVideo()) startFor(m.from, j.n < 2).catch(function () {});
+      else post({ k: 'rtc', to: m.from, type: 'nostream' });
+    } else if (m.type === 'quality') {
+      if (m.q && QUAL[m.q]) { curQ = m.q; Object.keys(peers).forEach(function (id) { tune(peers[id]); }); }
     } else if (m.type === 'answer') {
       var e = peers[m.from];
       if (e) {
@@ -211,6 +250,7 @@
       var sc = a;
       if (!v.paused && !v.ended && v.readyState >= 2) sc += 1e9;
       else if (v.currentTime > 0) sc += 1e6;
+      else if (v.readyState >= 2 || v.videoWidth > 0) sc += 1e4;
       if (sc > bs) { bs = sc; best = v; }
     }
     return best;
@@ -411,20 +451,24 @@
     };
   }
 
-  // Сообщаем приложению, что на странице играет видео, и как его лучше передать зрителям:
-  // 'capture' — снять картинку и звук прямо с плеера (WebRTC), 'direct' — файл с чужого сервера без разрешения для захвата
-  // (картинка при захвате была бы чёрной), тогда зрителю отдаётся прямой адрес.
+  // Сообщаем приложению, что на странице играет видео, и как его передавать зрителям:
+  // 'capture' — снять картинку и звук прямо с плеера (WebRTC); 'direct' — снять нельзя (видео с чужого сервера
+  // без разрешения), тогда зрителю отдаётся прямой адрес файла; 'none' — передать нечем.
+  function canCapture(v) {
+    try {
+      if (!v.captureStream) return false;
+      var st = window.__coCapture ? window.__coCapture(v) : v.captureStream();
+      return st.getTracks().length > 0;
+    } catch (e) { return false; }
+  }
   function reportSrc(v) {
+    if (mainVideo() !== v) return;          // подгруженные «соседние» ролики не считаем
+    if (v.readyState < 2) return;           // данных ещё нет — проверять рано
     var d = v.duration;
     var src = v.currentSrc || v.src || '';
-    var direct = false;
-    try {
-      if (/^https?:/i.test(src)) {
-        var u = new URL(src, location.href);
-        direct = (u.origin !== location.origin) && !v.crossOrigin;
-      }
-    } catch (e) {}
-    post({ k: 'src', url: src, mode: direct ? 'direct' : 'capture', dur: isFinite(d) ? d : 0, page: location.href });
+    var isHttp = /^https?:/i.test(src);
+    var mode = canCapture(v) ? 'capture' : (isHttp ? 'direct' : 'none');
+    post({ k: 'src', url: src, mode: mode, dur: isFinite(d) ? d : 0, page: location.href });
   }
   ['loadedmetadata', 'durationchange', 'playing'].forEach(function (n) {
     document.addEventListener(n, function (e) {
@@ -474,7 +518,7 @@
     var vs = document.getElementsByTagName('video'), arr = [];
     for (var i = 0; i < vs.length && i < 5; i++) {
       var v = vs[i], r = v.getBoundingClientRect();
-      arr.push({ w: Math.round(r.width), h: Math.round(r.height), paused: v.paused, rs: v.readyState, ct: Math.round(v.currentTime),
+      arr.push({ w: Math.round(r.width), h: Math.round(r.height), paused: v.paused, rs: v.readyState, ct: Math.round(v.currentTime), tr: (v.srcObject ? 1 : 0),
         src: (v.currentSrc || '').slice(0, 50), cors: !!v.crossOrigin });
     }
     var loc = '';

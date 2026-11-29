@@ -21,6 +21,7 @@ import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -157,6 +158,7 @@ class MainActivity : Activity(), SyncBridge.Callback {
     private var mediaDur = 0.0
     private var rtcFailedUrl: String? = null
     private var rtcFailedUntil = 0L
+    private var quality = "high"
     private var navAtMs = 0L
     private var lastVideoAt = 0L
     private var viewerTemplate: String? = null
@@ -237,6 +239,7 @@ class MainActivity : Activity(), SyncBridge.Callback {
             prefs.edit().putString("uid", myId).apply()
         }
         myName = prefs.getString("name", "") ?: ""
+        quality = prefs.getString("quality", "high") ?: "high"
         loadMyAvatar()
         extrasCache = parseExtras(prefs.getString("route_extra", "") ?: "")
         applyRouting(prefs.getBoolean("route_ru", true))
@@ -804,6 +807,24 @@ class MainActivity : Activity(), SyncBridge.Callback {
         }
     }
 
+    private fun qualityName(): String = when (quality) {
+        "medium" -> "среднее (480p)"
+        "low" -> "лёгкое (360p)"
+        else -> "высокое (720p)"
+    }
+
+    // Качество картинки, которую главный передаёт зрителям. Если телефон главного не тянет, ставь ниже.
+    private fun cycleQuality() {
+        quality = when (quality) {
+            "high" -> "medium"
+            "medium" -> "low"
+            else -> "high"
+        }
+        prefs.edit().putString("quality", quality).apply()
+        web.evaluateJavascript("window.__coRtcIn&&window.__coRtcIn({type:'quality',q:'" + quality + "'})", null)
+        Toast.makeText(this, "Качество трансляции: " + qualityName(), Toast.LENGTH_SHORT).show()
+    }
+
     // Диагностика: какие кадры и видео видит скрипт на текущей странице главного.
     private fun runDiag() {
         diagLines.clear()
@@ -843,6 +864,7 @@ class MainActivity : Activity(), SyncBridge.Callback {
                 sb.append(" · видео ").append(v.optInt("w")).append("x").append(v.optInt("h"))
                     .append(if (v.optBoolean("paused")) " пауза" else " играет")
                     .append(" ").append(v.optInt("ct")).append("с")
+                    .append(" данных:").append(v.optInt("rs"))
             }
         }
         if (diagLines.size < 12) diagLines.add(sb.toString())
@@ -887,6 +909,23 @@ class MainActivity : Activity(), SyncBridge.Callback {
                 }
             }
             .show()
+    }
+
+    // Когда главный сворачивает приложение, окно уходит в маленькое (картинка в картинке) — страница продолжает работать и передавать видео.
+    override fun onUserLeaveHint() {
+        super.onUserLeaveHint()
+        if (Build.VERSION.SDK_INT >= 26 && roomCode != null && amOwner() && (liveOn || streamUrl != null)) {
+            try {
+                enterPictureInPictureMode(android.app.PictureInPictureParams.Builder().build())
+            } catch (e: Exception) {
+            }
+        }
+    }
+
+    override fun onPictureInPictureModeChanged(isInPictureInPictureMode: Boolean, newConfig: android.content.res.Configuration) {
+        super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
+        if (this::topBar.isInitialized) topBar.visibility = if (isInPictureInPictureMode) View.GONE else View.VISIBLE
+        if (isInPictureInPictureMode && this::chatPanel.isInitialized) chatPanel.visibility = View.GONE
     }
 
     private fun installScripts() {
@@ -1354,10 +1393,10 @@ class MainActivity : Activity(), SyncBridge.Callback {
         mediaKnown = false
         lastScroll = -1.0
         streamFailedUrl = null
-        // режим видео остаётся включённым: если на новой странице видео не появится за 8 секунд, зрителям скажем выключить его
+        // режим видео остаётся включённым: если на новой странице видео не появится за 5 секунд, зрителям скажем выключить его
         navAtMs = now()
         handler.removeCallbacks(noVideoCheck)
-        handler.postDelayed(noVideoCheck, 8000)
+        handler.postDelayed(noVideoCheck, 5000)
         mediaAt = System.currentTimeMillis()
         sendMsg(JSONObject().put("t", "nav").put("url", url).put("force", force))
     }
@@ -1429,6 +1468,7 @@ class MainActivity : Activity(), SyncBridge.Callback {
         lastVideoAt = now()
         val url = o.optString("url")
         val mode = o.optString("mode")
+        if (mode == "none") return
         if (mode == "direct" && (url.startsWith("http://") || url.startsWith("https://"))) {
             if (url == streamUrl) return
             val page = o.optString("page")
@@ -1472,12 +1512,14 @@ class MainActivity : Activity(), SyncBridge.Callback {
         updateShield()
         handler.removeCallbacks(uiTick)
         handler.post(uiTick)
+        updateRoomLabel()
         toastSoon("Смотрим вместе. Управляет " + nameOf(controllerId))
     }
 
     private fun stopLive() {
         if (!liveMode) return
         liveMode = false
+        updateRoomLabel()
         val u = ownerUrl
         if (u.startsWith("http")) {
             suppressedUrl = u
@@ -1617,6 +1659,7 @@ class MainActivity : Activity(), SyncBridge.Callback {
     private fun leaveStream() {
         liveMode = false
         releasePlayer()
+        if (this::roomLabel.isInitialized) updateRoomLabel()
         if (this::playerHolder.isInitialized) playerHolder.visibility = View.GONE
         if (streamFull) toggleStreamFullscreen()
         streamUrl = null
@@ -2168,6 +2211,10 @@ class MainActivity : Activity(), SyncBridge.Callback {
         }
         col.addView(button("Поделиться кодом комнаты", 0xFF2A2A3A.toInt()) { shareCode() }, lp(10))
         if (amOwner()) {
+            col.addView(button("Качество трансляции: " + qualityName(), 0xFF2A2A3A.toInt()) {
+                membersDialog?.dismiss()
+                cycleQuality()
+            }, lp(10))
             col.addView(button("Диагностика видео", 0xFF2A2A3A.toInt()) {
                 membersDialog?.dismiss()
                 runDiag()
@@ -2439,6 +2486,7 @@ class MainActivity : Activity(), SyncBridge.Callback {
                         pickingUntil = 0L
                         if (liveMode || player != null) {
                             currentUrl = url // остаёмся на видео главного, пока оно идёт
+                            if (liveMode) web.evaluateJavascript("window.__rtcIn&&window.__rtcIn({type:'busy'})", null)
                         } else {
                             leaveStream()
                             openRemote(url)
@@ -2471,6 +2519,7 @@ class MainActivity : Activity(), SyncBridge.Callback {
                     if (!amOwner() && from != hostId) return
                     val msg = JSONObject().put("type", o.optString("type")).put("from", from)
                     if (o.has("data")) msg.put("data", o.get("data"))
+                    if (amOwner()) msg.put("q", quality)
                     if (amOwner()) {
                         web.evaluateJavascript("window.__coRtcIn&&window.__coRtcIn(" + msg.toString() + ")", null)
                     } else if (liveMode) {
