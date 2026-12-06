@@ -59,6 +59,8 @@ class RouteProxy(private val ctx: Context, private val isDirect: (String) -> Boo
     @Volatile
     private var cellularNetwork: Network? = null
 
+    private val cellularMonitor = java.lang.Object()
+
     @Volatile
     private var cellularCallback: ConnectivityManager.NetworkCallback? = null
 
@@ -111,6 +113,7 @@ class RouteProxy(private val ctx: Context, private val isDirect: (String) -> Boo
                 override fun onLost(network: Network) {
                     if (cellularNetwork == network) cellularNetwork = null
                     if (cachedNet == network) cachedNet = null
+                    synchronized(cellularMonitor) { cellularMonitor.notifyAll() }
                 }
             }
             cellularCallback = callback
@@ -143,6 +146,7 @@ class RouteProxy(private val ctx: Context, private val isDirect: (String) -> Boo
             cellularNetwork = null
             cachedNet = null
         }
+        synchronized(cellularMonitor) { cellularMonitor.notifyAll() }
     }
 
     private fun acceptLoop(ss: ServerSocket) {
@@ -338,29 +342,38 @@ class RouteProxy(private val ctx: Context, private val isDirect: (String) -> Boo
         return best
     }
 
-    // Возвращает только активную сотовую сеть без VPN. Wi-Fi здесь намеренно исключён.
+    // Возвращает только подтверждённую сотовую сеть. Не использует общий cachedNet:
+    // он предназначен для других прямых маршрутов и мог содержать Wi-Fi.
     @Suppress("DEPRECATION")
     private fun cellularNetwork(): Network? {
         cellularNetwork?.let { return it }
-        val t = System.currentTimeMillis()
-        val cached = cachedNet
-        if (cached != null && t - cachedAt < 5000) return cached
-        try {
-            val cm = ctx.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
-            for (network in cm.allNetworks) {
-                val caps = cm.getNetworkCapabilities(network) ?: continue
-                if (!caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) continue
-                if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) continue
-                if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)) continue
-                if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) continue
-                cachedNet = network
-                cachedAt = t
-                return network
+        val deadline = System.currentTimeMillis() + 12000L
+        while (System.currentTimeMillis() < deadline) {
+            try {
+                val cm = ctx.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+                for (network in cm.allNetworks) {
+                    val caps = cm.getNetworkCapabilities(network) ?: continue
+                    if (!caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) continue
+                    if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) continue
+                    if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)) continue
+                    if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) continue
+                    cellularNetwork = network
+                    return network
+                }
+            } catch (_: Exception) {
             }
-        } catch (_: Exception) {
+            val remaining = deadline - System.currentTimeMillis()
+            if (remaining <= 0L) break
+            try {
+                synchronized(cellularMonitor) {
+                    cellularMonitor.wait(minOf(remaining, 1000L))
+                }
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+                return null
+            }
+            cellularNetwork?.let { return it }
         }
-        cachedNet = null
-        cachedAt = t
         return null
     }
 }
