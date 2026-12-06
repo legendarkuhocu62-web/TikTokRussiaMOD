@@ -399,7 +399,7 @@ class MainActivity : Activity(), SyncBridge.Callback {
         col.addView(resumeBtn, lp(24))
 
         val sw = Switch(this)
-        sw.text = "🇷🇺 Российские сайты напрямую, мимо VPN"
+        sw.text = "🇷🇺 Домены .ru — через мобильную сеть без VPN"
         sw.setTextColor(Color.WHITE)
         sw.textSize = 15f
         sw.isChecked = prefs.getBoolean("route_ru", true)
@@ -1830,10 +1830,12 @@ class MainActivity : Activity(), SyncBridge.Callback {
                     val caps = cm.getNetworkCapabilities(n) ?: continue
                     if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
                         vpn = true
-                    } else if (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
-                        caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+                    } else if (caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) &&
+                        caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+                        caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN) &&
+                        caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
                     ) {
-                        if (phys == null || caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) phys = n
+                        phys = n
                     }
                 }
             } catch (e: Exception) {
@@ -1853,8 +1855,10 @@ class MainActivity : Activity(), SyncBridge.Callback {
                 sb.append("Нет доступа в интернет или сервис проверки недоступен.")
             } else if (!vpn) {
                 sb.append("VPN не найден: все сайты и так ходят напрямую.")
+            } else if (phys == null) {
+                sb.append("❌ Не найдена активная мобильная сеть. Для доменов .ru включи мобильные данные. Wi-Fi и VPN не будут использоваться как запасной маршрут.")
             } else if (ipDirect != null && ipDirect != ipDefault) {
-                sb.append("✅ Обход работает. Российские сайты увидят твой настоящий IP (").append(ipDirect).append("), остальные пойдут через VPN.")
+                sb.append("✅ Прямой маршрут через мобильные данные работает. Домены .ru будут открываться через этот IP (").append(ipDirect).append("), остальные пойдут обычным маршрутом.")
             } else {
                 sb.append("❌ Твой VPN не разрешает приложениям обходить его: весь трафик всё равно уходит в туннель, поэтому российские сайты видят иностранный IP.\n\n")
                 sb.append("Это нельзя исправить внутри приложения. Что можно сделать в самом VPN-приложении:\n")
@@ -1881,7 +1885,7 @@ class MainActivity : Activity(), SyncBridge.Callback {
         return null
     }
 
-    // Российские сайты ходят напрямую (мимо VPN), остальные — как обычно.
+    // Домены .ru и другие выбранные прямые домены идут через мобильную сеть, остальные — обычным маршрутом.
     private fun applyRouting(on: Boolean) {
         try {
             if (on) {
