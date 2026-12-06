@@ -319,6 +319,12 @@ class RouteProxy(private val ctx: Context, private val isDirect: (String) -> Boo
         }
     }
 
+    fun routeDescription(host: String): String = when {
+        RuRoutes.isT2Whitelist(host) -> "обычный маршрут SIM (доступ зависит от белого списка T2)"
+        isDirect(host) -> "отдельная физическая сеть (не VPN)"
+        else -> "обычный системный маршрут (при VPN может идти через VPN)"
+    }
+
     private fun open(host: String, port: Int): Socket {
         if (RuRoutes.isT2Whitelist(host)) {
             // Белый список T2 работает на обычном маршруте SIM-карты.
