@@ -18,27 +18,37 @@ import java.util.concurrent.Executors
 
 /** Какие сайты считаются «российскими» и ходят напрямую, мимо VPN. */
 object RuRoutes {
+    // Только домены, названия которых опубликованы на официальной странице T2.
+    // Это начальный список основных доменов, а не гарантия покрытия всех CDN/поддоменов.
+    private val t2Whitelist = listOf(
+        "yandex.ru", "vk.com", "ok.ru", "mail.ru", "max.ru",
+        "rutube.ru", "kinopoisk.ru", "dzen.ru", "okko.tv", "ivi.ru", "premier.one",
+        "gosuslugi.ru", "gov.ru", "nalog.gov.ru", "mos.ru",
+        "lenta.ru", "gazeta.ru", "rbc.ru", "rambler.ru", "kommersant.ru",
+        "kp.ru", "iz.ru", "aif.ru", "rg.ru", "tass.ru", "ria.ru", "mk.ru",
+        "ctc.ru", "1tv.ru", "ntv.ru", "tnt-online.ru", "tv3.ru", "tvcenter.ru",
+        "5-tv.ru", "ren.tv", "mir24.tv", "otr-online.ru", "tvzvezda.ru"
+    )
+
     private val builtin = listOf(
-        ".ru", ".su", ".xn--p1ai", ".xn--80asehdb", ".xn--80aswg",
-        "vk.com", "vk.me", "vk-cdn.net", "vkuseraudio.net", "vkuservideo.net", "userapi.com", "mycdn.me",
+        "vk.me", "vk-cdn.net", "vkuseraudio.net", "vkuservideo.net", "userapi.com", "mycdn.me",
         "yandex.com", "yandex.net", "yandex.by", "yandex.kz", "yandex.uz", "yastatic.net", "yandexcloud.net",
         "okko.tv", "ivi.tv", "wink.tv", "premier.one", "kinopoisk.net", "kodik.info", "kodik.biz", "kodik.cc"
     )
 
-    fun isDirect(host: String, extra: List<String>): Boolean {
+    private fun matches(host: String, rules: List<String>): Boolean {
         val h = host.lowercase().trimEnd('.')
         if (h.isEmpty()) return false
-        for (rule in builtin + extra) {
-            val t = rule.trim().lowercase()
-            if (t.isEmpty()) continue
-            if (t.startsWith(".")) {
-                if (h.endsWith(t)) return true
-            } else if (h == t || h.endsWith(".$t")) {
-                return true
-            }
+        return rules.any { raw ->
+            val rule = raw.trim().lowercase().trimStart('.')
+            rule.isNotEmpty() && (h == rule || h.endsWith(".$rule"))
         }
-        return false
     }
+
+    fun isT2Whitelist(host: String): Boolean = matches(host, t2Whitelist)
+
+    fun isDirect(host: String, extra: List<String>): Boolean =
+        matches(host, builtin + extra)
 }
 
 /**
@@ -310,22 +320,14 @@ class RouteProxy(private val ctx: Context, private val isDirect: (String) -> Boo
     }
 
     private fun open(host: String, port: Int): Socket {
-        if (isRuDomain(host)) {
-            // Только домены .ru принудительно идут через мобильную сеть без VPN.
-            // Нет мобильной сети — завершаем соединение, не переключаясь на Wi-Fi/VPN.
-            val net = cellularNetwork() ?: throw IOException(
-                "Для $host нужны включённые мобильные данные и доступная сотовая сеть без VPN"
-            )
-            try {
-                val addr = net.getAllByName(host).firstOrNull()
-                    ?: throw IOException("Не удалось разрешить адрес $host через мобильную сеть")
-                val s = net.socketFactory.createSocket()
-                s.connect(InetSocketAddress(addr, port), 12000)
-                s.tcpNoDelay = true
-                return s
-            } catch (e: Exception) {
-                throw IOException("Не удалось открыть $host напрямую через мобильную сеть. Проверь обход VPN.", e)
-            }
+        if (RuRoutes.isT2Whitelist(host)) {
+            // Белый список T2 работает на обычном маршруте SIM-карты.
+            // Не привязываем сокет к Network: это вызывало EPERM и не добавляет домен
+            // в список оператора. Для штатной работы T2 просит выключить VPN.
+            val s = Socket()
+            s.connect(InetSocketAddress(host, port), 12000)
+            s.tcpNoDelay = true
+            return s
         }
         if (isDirect(host)) {
             // Для остальных ранее настроенных прямых сервисов сохраняем прежний маршрут.
