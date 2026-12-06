@@ -836,7 +836,25 @@ class MainActivity : Activity(), SyncBridge.Callback {
             sb.append("Страница: ").append(if (currentUrl.isEmpty()) "—" else currentUrl.take(60)).append("\n")
             sb.append("Режим: ")
                 .append(if (liveOn) "живая картинка (📡)" else if (streamUrl != null) "прямой файл (🎞)" else "видео не найдено")
-                .append("\n\n")
+                .append("\\n\\n")
+            sb.append("Сетевые адреса видеопотока (без параметров URL):\\n")
+            val mediaHosts = LinkedHashSet<String>()
+            for (u in mediaReq.keys.toList().takeLast(40).asReversed()) {
+                try { mediaHosts.add(URL(u).host.lowercase(Locale.ROOT)) } catch (_: Exception) {}
+            }
+            if (streamUrl != null) {
+                try { mediaHosts.add(URL(streamUrl!!).host.lowercase(Locale.ROOT)) } catch (_: Exception) {}
+            }
+            if (mediaHosts.isEmpty()) {
+                sb.append("Пока не обнаружены. Открой страницу и запусти видео, затем повтори проверку.\\n")
+            } else {
+                for (host in mediaHosts.take(12)) {
+                    sb.append("• ").append(host).append(" — ")
+                        .append(routeProxy?.routeDescription(host) ?: "прокси выключен")
+                        .append("\\n")
+                }
+            }
+            sb.append("\\nПримечание: маршрут показывает только путь соединения. Он не меняет регион/IP и не снимает географические ограничения самого видеосервиса.\\n\\n")
             if (diagLines.isEmpty()) {
                 sb.append("Скрипт на странице не ответил. Возможно, страница ещё грузится или в неё не удалось добавить скрипт.")
             } else {
