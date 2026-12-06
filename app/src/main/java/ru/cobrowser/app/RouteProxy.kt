@@ -64,6 +64,9 @@ class RouteProxy(private val ctx: Context, private val isDirect: (String) -> Boo
     @Volatile
     private var cellularCallback: ConnectivityManager.NetworkCallback? = null
 
+    @Volatile private var cellularStatus: String = "Запрос не выполнен"
+    @Volatile private var cellularLastError: String = ""
+
     @Synchronized
     fun start(): Int {
         val s = server
@@ -103,11 +106,19 @@ class RouteProxy(private val ctx: Context, private val isDirect: (String) -> Boo
             cellularCallback?.let { cm.unregisterNetworkCallback(it) }
             val callback = object : ConnectivityManager.NetworkCallback() {
                 override fun onAvailable(network: Network) {
+                    cellularStatus = "onAvailable: $network"
                     updateCellularCandidate(cm, network)
                 }
 
                 override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
+                    cellularStatus = "onCapabilitiesChanged: $network; CELLULAR=${caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)}; INTERNET=${caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)}; NOT_VPN=${caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)}"
                     updateCellularCandidate(cm, network, caps)
+                }
+
+                override fun onUnavailable() {
+                    cellularNetwork = null
+                    cellularStatus = "onUnavailable: Android не предоставил мобильную сеть"
+                    synchronized(cellularMonitor) { cellularMonitor.notifyAll() }
                 }
 
                 override fun onLost(network: Network) {
@@ -122,10 +133,33 @@ class RouteProxy(private val ctx: Context, private val isDirect: (String) -> Boo
                 .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
                 .build()
             cm.requestNetwork(request, callback)
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            cellularLastError = "${e.javaClass.simpleName}: ${e.message}"
+            cellularStatus = "requestNetwork exception"
             cellularCallback = null
             cellularNetwork = null
         }
+    }
+
+    fun cellularDiagnostics(): String =
+        "Статус: $cellularStatus\\nСеть: ${cellularNetwork ?: "не получена"}\\nОшибка: ${cellularLastError.ifBlank { "нет" }}"
+
+    fun probeCellularIp(): String {
+        val net = cellularNetwork() ?: return "CELLULAR не получена. $cellularStatus"
+        val errors = ArrayList<String>()
+        for (endpoint in listOf("https://api.ipify.org", "https://ifconfig.me/ip", "https://icanhazip.com")) {
+            try {
+                val c = net.openConnection(URL(endpoint))
+                c.connectTimeout = 7000
+                c.readTimeout = 7000
+                val ip = c.getInputStream().bufferedReader().use { it.readText() }.trim()
+                if (ip.length in 7..45) return "IP через CELLULAR: $ip\\nСеть: $net"
+                errors.add("$endpoint: некорректный ответ")
+            } catch (e: Exception) {
+                errors.add("$endpoint: ${e.javaClass.simpleName}: ${e.message}")
+            }
+        }
+        return "Сеть получена ($net), IP-проверка не прошла:\\n" + errors.joinToString("\\n")
     }
 
     private fun updateCellularCandidate(
@@ -138,6 +172,7 @@ class RouteProxy(private val ctx: Context, private val isDirect: (String) -> Boo
             caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
             caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
         if (valid) {
+            cellularStatus = "Сотовая сеть доступна: $network"
             cellularNetwork = network
             cachedNet = network
             cachedAt = System.currentTimeMillis()
