@@ -101,16 +101,16 @@ class RouteProxy(private val ctx: Context, private val isDirect: (String) -> Boo
             cellularCallback?.let { cm.unregisterNetworkCallback(it) }
             val callback = object : ConnectivityManager.NetworkCallback() {
                 override fun onAvailable(network: Network) {
-                    cellularNetwork = network
-                    cachedNet = network
-                    cachedAt = System.currentTimeMillis()
+                    updateCellularCandidate(cm, network)
+                }
+
+                override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
+                    updateCellularCandidate(cm, network, caps)
                 }
 
                 override fun onLost(network: Network) {
-                    if (cellularNetwork == network) {
-                        cellularNetwork = null
-                        cachedNet = null
-                    }
+                    if (cellularNetwork == network) cellularNetwork = null
+                    if (cachedNet == network) cachedNet = null
                 }
             }
             cellularCallback = callback
@@ -122,6 +122,26 @@ class RouteProxy(private val ctx: Context, private val isDirect: (String) -> Boo
         } catch (_: Exception) {
             cellularCallback = null
             cellularNetwork = null
+        }
+    }
+
+    private fun updateCellularCandidate(
+        cm: ConnectivityManager,
+        network: Network,
+        supplied: NetworkCapabilities? = null
+    ) {
+        val caps = supplied ?: cm.getNetworkCapabilities(network) ?: return
+        val valid = caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) &&
+            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN) &&
+            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+        if (valid) {
+            cellularNetwork = network
+            cachedNet = network
+            cachedAt = System.currentTimeMillis()
+        } else if (cellularNetwork == network) {
+            cellularNetwork = null
+            cachedNet = null
         }
     }
 
