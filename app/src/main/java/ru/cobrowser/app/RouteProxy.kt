@@ -136,8 +136,7 @@ class RouteProxy(private val ctx: Context, private val isDirect: (String) -> Boo
         val caps = supplied ?: cm.getNetworkCapabilities(network) ?: return
         val valid = caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) &&
             caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
-            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN) &&
-            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
         if (valid) {
             cellularNetwork = network
             cachedNet = network
@@ -356,7 +355,6 @@ class RouteProxy(private val ctx: Context, private val isDirect: (String) -> Boo
                     if (!caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) continue
                     if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) continue
                     if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)) continue
-                    if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) continue
                     cellularNetwork = network
                     return network
                 }
