@@ -349,107 +349,123 @@
   }
   ['loadedmetadata', 'playing', 'play'].forEach(function (n) { document.addEventListener(n, onReadyEv, true); });
 
-  // ===== Зеркалирование интерфейса: прокрутка, нажатия, ввод (только верхний документ) =====
-  if (window === window.top) {
+  // ===== Зеркалирование интерфейса во всех документах, включая iframe =====
+  (function installUiMirror() {
     var uiSuppress = 0, scrollT = null;
-
-    var cssPath = function (el) {
+    function postUp(d) {
+      if (window !== window.top) {
+        try { window.parent.postMessage({ __co: 'ui-up', data: d }, '*'); } catch (e) {}
+      } else {
+        post({ k: 'ui', e: d.e, sel: d.sel || '', nx: d.nx, ny: d.ny, y: d.y, val: d.val, tag: d.tag, nested: !!d.nested });
+      }
+    }
+    function cssPath(el) {
       var parts = [];
       while (el && el.nodeType === 1 && el !== document.documentElement) {
         var part = el.nodeName.toLowerCase();
-        if (el.id && /^[A-Za-z][\w-]*$/.test(el.id) && document.querySelectorAll('#' + el.id).length === 1) {
-          parts.unshift('#' + el.id);
-          break;
+        if (el.id && /^[A-Za-z][\\w-]*$/.test(el.id) && document.querySelectorAll('#' + el.id).length === 1) {
+          parts.unshift('#' + el.id); break;
         }
         var idx = 1, sib = el;
-        while ((sib = sib.previousElementSibling)) { if (sib.nodeName === el.nodeName) idx++; }
+        while ((sib = sib.previousElementSibling)) if (sib.nodeName === el.nodeName) idx++;
         parts.unshift(part + ':nth-of-type(' + idx + ')');
         el = el.parentElement;
       }
       return parts.join(' > ');
-    };
-
-    var scrollRatio = function () {
-      var d = document.documentElement;
-      var max = Math.max(1, (d.scrollHeight || 0) - window.innerHeight);
-      var y = window.pageYOffset || d.scrollTop || 0;
-      return Math.min(1, Math.max(0, y / max));
-    };
-
-    var ripple = function (x, y) {
+    }
+    function scrollInfo(target) {
+      var root = target === document || target === document.documentElement || target === document.body;
+      var el = root ? document.documentElement : target;
+      var max = Math.max(1, (el.scrollHeight || 0) - (root ? window.innerHeight : el.clientHeight));
+      var pos = root ? (window.pageYOffset || el.scrollTop || 0) : el.scrollTop;
+      return { e: 'scroll', sel: root ? '' : cssPath(el), nested: !root, y: Math.max(0, Math.min(1, pos / max)) };
+    }
+    function ripple(x, y) {
       try {
         var d = document.createElement('div');
-        d.style.cssText = 'position:fixed;z-index:2147483647;pointer-events:none;width:46px;height:46px;' +
-          'margin:-23px 0 0 -23px;border-radius:50%;border:3px solid #a78bfa;background:rgba(124,58,237,.35);' +
-          'left:' + x + 'px;top:' + y + 'px;transition:transform .55s ease-out,opacity .55s ease-out;' +
-          'transform:scale(.4);opacity:1';
+        d.style.cssText = 'position:fixed;z-index:2147483647;pointer-events:none;width:46px;height:46px;margin:-23px 0 0 -23px;border-radius:50%;border:3px solid #a78bfa;background:rgba(124,58,237,.35);left:' + x + 'px;top:' + y + 'px;transition:transform .55s ease-out,opacity .55s ease-out;transform:scale(.4);opacity:1';
         (document.body || document.documentElement).appendChild(d);
-        requestAnimationFrame(function () {
-          requestAnimationFrame(function () { d.style.transform = 'scale(1.7)'; d.style.opacity = '0'; });
-        });
-        setTimeout(function () { if (d.parentNode) d.parentNode.removeChild(d); }, 800);
-      } catch (e) {}
-    };
-
-    // --- управляющий: отправляет ---
-    window.addEventListener('scroll', function () {
-      if (!window.__coCtl || Date.now() < uiSuppress || scrollT) return;
-      scrollT = setTimeout(function () {
-        scrollT = null;
-        post({ k: 'ui', e: 'scroll', y: scrollRatio() });
-      }, 120);
-    }, { passive: true });
-
-    document.addEventListener('click', function (e) {
-      if (!window.__coCtl || !e.isTrusted) return;
-      post({ k: 'ui', e: 'click', sel: cssPath(e.target), nx: e.clientX / window.innerWidth, ny: e.clientY / window.innerHeight });
-    }, true);
-
-    document.addEventListener('input', function (e) {
-      if (!window.__coCtl || !e.isTrusted) return;
-      var t = e.target;
-      if (!t || !/^(INPUT|TEXTAREA)$/.test(t.tagName)) return;
-      var ty = (t.type || '').toLowerCase();
-      if (ty === 'password' || ty === 'file') return;
-      var ac = (t.getAttribute('autocomplete') || '').toLowerCase();
-      if (ac.indexOf('cc-') === 0 || ac.indexOf('password') >= 0) return;
-      post({ k: 'ui', e: 'input', sel: cssPath(t), val: String(t.value).slice(0, 500) });
-    }, true);
-
-    // --- остальные: повторяют ---
-    window.__coUi = function (d) {
+        requestAnimationFrame(function(){ requestAnimationFrame(function(){ d.style.transform='scale(1.7)'; d.style.opacity='0'; }); });
+        setTimeout(function(){ if(d.parentNode)d.parentNode.removeChild(d); },800);
+      } catch(e) {}
+    }
+    function apply(d) {
       if (!d) return;
       try {
         if (d.e === 'scroll') {
-          var dd = document.documentElement;
-          var max = Math.max(0, (dd.scrollHeight || 0) - window.innerHeight);
-          uiSuppress = Date.now() + 500;
-          window.scrollTo(0, Math.round((d.y || 0) * max));
-        } else if (d.e === 'click') {
-          var x = d.nx * window.innerWidth, y = d.ny * window.innerHeight;
-          ripple(x, y);
           var el = null;
-          try { el = d.sel ? document.querySelector(d.sel) : null; } catch (err) {}
-          if (!el) el = document.elementFromPoint(x, y);
+          if (d.nested && d.sel) { try { el = document.querySelector(d.sel); } catch(e) {} }
+          var root = !el;
+          if (root) el = document.scrollingElement || document.documentElement;
+          var max = Math.max(0, el.scrollHeight - (root ? window.innerHeight : el.clientHeight));
+          uiSuppress = Date.now() + 600;
+          if (root) window.scrollTo(0, Math.round((d.y || 0) * max));
+          else el.scrollTop = Math.round((d.y || 0) * max);
+        } else if (d.e === 'click') {
+          var x = (d.nx || 0.5) * window.innerWidth, y = (d.ny || 0.5) * window.innerHeight;
+          ripple(x,y);
+          var el = null;
+          try { el = d.sel ? document.querySelector(d.sel) : null; } catch(e) {}
+          if (!el) el = document.elementFromPoint(x,y);
           if (!el) return;
-          // Переходы по ссылкам повторяет синхронизация адреса, чтобы не открывать дважды.
           var a = el.closest ? el.closest('a[href]') : null;
-          if (a && /^https?:/i.test(a.href)) return;
+          if (!d.frame && a && /^https?:/i.test(a.href)) return;
           el.click();
         } else if (d.e === 'input') {
-          var f = null;
-          try { f = document.querySelector(d.sel); } catch (err) {}
-          if (f && 'value' in f) {
-            var proto = f.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+          var f = null; try { f = d.sel ? document.querySelector(d.sel) : null; } catch(e) {}
+          if (f && 'value' in f && !/password|file/i.test(f.type || '')) {
+            var proto = f.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype :
+              (f.tagName === 'SELECT' ? HTMLSelectElement.prototype : HTMLInputElement.prototype);
             var desc = Object.getOwnPropertyDescriptor(proto, 'value');
             if (desc && desc.set) desc.set.call(f, d.val); else f.value = d.val;
-            f.dispatchEvent(new Event('input', { bubbles: true }));
-            f.dispatchEvent(new Event('change', { bubbles: true }));
+            f.dispatchEvent(new Event('input',{bubbles:true}));
+            f.dispatchEvent(new Event('change',{bubbles:true}));
           }
         }
-      } catch (err) {}
+      } catch(e) {}
+    }
+    window.addEventListener('scroll', function(e) {
+      if (!window.__coCtl || Date.now() < uiSuppress || scrollT) return;
+      var target = e.target || document;
+      scrollT = setTimeout(function(){ scrollT=null; postUp(scrollInfo(target)); }, 140);
+    }, true);
+    document.addEventListener('click', function(e) {
+      if (!window.__coCtl || !e.isTrusted) return;
+      var t = e.target;
+      var ac = t && t.closest ? t.closest('a[href]') : null;
+      postUp({e:'click',sel:cssPath(t),nx:e.clientX/window.innerWidth,ny:e.clientY/window.innerHeight,frame:window!==window.top});
+    }, true);
+    function onValue(e) {
+      if (!window.__coCtl || !e.isTrusted) return;
+      var t=e.target;
+      if (!t || !/^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName)) return;
+      var ty=(t.type||'').toLowerCase(), ac=(t.getAttribute('autocomplete')||'').toLowerCase();
+      if (ty==='password'||ty==='file'||ac.indexOf('cc-')===0||ac.indexOf('password')>=0) return;
+      postUp({e:'input',sel:cssPath(t),val:String(t.value).slice(0,500)});
+    }
+    document.addEventListener('input',onValue,true);
+    document.addEventListener('change',onValue,true);
+    window.__coUi = function(d) {
+      apply(d);
+      if (window === window.top) {
+        var fr=document.getElementsByTagName('iframe');
+        for(var i=0;i<fr.length;i++) try { fr[i].contentWindow.postMessage({__co:'ui-down',data:d},'*'); } catch(e) {}
+      }
     };
-  }
+    window.addEventListener('message',function(e) {
+      var m=e.data;
+      if (!m || typeof m!=='object') return;
+      if (m.__co==='ui-up' && m.data) {
+        if (window!==window.top) { try { window.parent.postMessage(m,'*'); } catch(x) {} }
+        else { var d=m.data;
+        post({k:'ui',e:d.e,sel:d.sel||'',nx:d.nx,ny:d.ny,y:d.y,val:d.val,nested:!!d.nested,frame:!!d.frame}); }
+      } else if (m.__co==='ui-down' && window!==window.top && m.data) {
+        apply(m.data);
+        var fr=document.getElementsByTagName('iframe');
+        for(var j=0;j<fr.length;j++) try { fr[j].contentWindow.postMessage(m,'*'); } catch(x) {}
+      }
+    },false);
+  })();
 
   // Сообщаем приложению, что на странице играет видео, и как его передавать зрителям:
   // 'capture' — снять картинку и звук прямо с плеера (WebRTC); 'direct' — снять нельзя (видео с чужого сервера

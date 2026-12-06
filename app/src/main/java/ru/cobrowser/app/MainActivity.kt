@@ -1063,11 +1063,16 @@ class MainActivity : Activity(), SyncBridge.Callback {
         val e = o.optString("e")
         val out = JSONObject().put("e", e)
         when (e) {
-            "scroll" -> out.put("y", o.optDouble("y", 0.0).coerceIn(0.0, 1.0))
+            "scroll" -> {
+                out.put("y", o.optDouble("y", 0.0).coerceIn(0.0, 1.0))
+                out.put("sel", o.optString("sel").take(400))
+                out.put("nested", o.optBoolean("nested"))
+            }
             "click" -> {
                 out.put("sel", o.optString("sel").take(400))
                 out.put("nx", o.optDouble("nx", 0.5).coerceIn(0.0, 1.0))
                 out.put("ny", o.optDouble("ny", 0.5).coerceIn(0.0, 1.0))
+                out.put("frame", o.optBoolean("frame"))
             }
             "input" -> {
                 out.put("sel", o.optString("sel").take(400))
