@@ -400,7 +400,7 @@ class MainActivity : Activity(), SyncBridge.Callback {
         col.addView(resumeBtn, lp(24))
 
         val sw = Switch(this)
-        sw.text = "🇷🇺 Домены .ru — через мобильную сеть без VPN"
+        sw.text = "🇷🇺 Белый список T2 — сеть SIM"
         sw.setTextColor(Color.WHITE)
         sw.textSize = 15f
         sw.isChecked = prefs.getBoolean("route_ru", true)
@@ -1803,7 +1803,7 @@ class MainActivity : Activity(), SyncBridge.Callback {
         et.setHintTextColor(0xFF8A8AA0.toInt())
         AlertDialog.Builder(this)
             .setTitle("Домены напрямую")
-            .setMessage("Сайты .ru, .su, .рф, ВК, Яндекс и другие российские уже включены. Добавь свои:")
+            .setMessage("Белый список T2 содержит только ресурсы, разрешённые оператором. Добавь дополнительные домены:")
             .setView(et)
             .setPositiveButton("Сохранить") { _, _ ->
                 val raw = et.text.toString()
