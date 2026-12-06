@@ -20,7 +20,8 @@ object Services {
         Service("Netflix", "https://www.netflix.com/", "netflix.com", 0xFF111111.toInt(), "N"),
         Service("Disney+", "https://www.disneyplus.com/", "disneyplus.com", 0xFF113CCF.toInt(), "D+"),
         Service("RuTube", "https://rutube.ru/", "rutube.ru", 0xFF1BBF4B.toInt(), "R"),
-        Service("VK Видео", "https://vkvideo.ru/", "vkvideo.ru", 0xFF0077FF.toInt(), "VK")
+        Service("VK Видео", "https://vkvideo.ru/", "vkvideo.ru", 0xFF0077FF.toInt(), "VK"),
+        Service("СТС", "https://ctc.ru/", "ctc.ru", 0xFFE53935.toInt(), "СТС")
     )
 }
 
