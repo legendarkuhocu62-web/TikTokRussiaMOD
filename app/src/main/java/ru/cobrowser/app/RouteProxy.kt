@@ -4,6 +4,8 @@ import android.content.Context
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
+import android.net.NetworkRequest
+import java.io.IOException
 import java.io.ByteArrayOutputStream
 import java.io.InputStream
 import java.io.OutputStream
@@ -54,12 +56,19 @@ class RouteProxy(private val ctx: Context, private val isDirect: (String) -> Boo
     @Volatile
     private var cachedAt = 0L
 
+    @Volatile
+    private var cellularNetwork: Network? = null
+
+    @Volatile
+    private var cellularCallback: ConnectivityManager.NetworkCallback? = null
+
     @Synchronized
     fun start(): Int {
         val s = server
         if (s != null && !s.isClosed) return s.localPort
         val ss = ServerSocket(0, 64, InetAddress.getByName("127.0.0.1"))
         server = ss
+        requestCellularNetwork()
         pool.execute {
             try {
                 acceptLoop(ss)
@@ -76,6 +85,44 @@ class RouteProxy(private val ctx: Context, private val isDirect: (String) -> Boo
         } catch (e: Exception) {
         }
         server = null
+        try {
+            val cm = ctx.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+            cellularCallback?.let { cm.unregisterNetworkCallback(it) }
+        } catch (_: Exception) {
+        }
+        cellularCallback = null
+        cellularNetwork = null
+        cachedNet = null
+    }
+
+    private fun requestCellularNetwork() {
+        try {
+            val cm = ctx.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+            cellularCallback?.let { cm.unregisterNetworkCallback(it) }
+            val callback = object : ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: Network) {
+                    cellularNetwork = network
+                    cachedNet = network
+                    cachedAt = System.currentTimeMillis()
+                }
+
+                override fun onLost(network: Network) {
+                    if (cellularNetwork == network) {
+                        cellularNetwork = null
+                        cachedNet = null
+                    }
+                }
+            }
+            cellularCallback = callback
+            val request = NetworkRequest.Builder()
+                .addTransportType(NetworkCapabilities.TRANSPORT_CELLULAR)
+                .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                .build()
+            cm.requestNetwork(request, callback)
+        } catch (_: Exception) {
+            cellularCallback = null
+            cellularNetwork = null
+        }
     }
 
     private fun acceptLoop(ss: ServerSocket) {
@@ -206,17 +253,21 @@ class RouteProxy(private val ctx: Context, private val isDirect: (String) -> Boo
 
     private fun open(host: String, port: Int): Socket {
         if (isDirect(host)) {
-            val net = physicalNetwork()
-            if (net != null) {
-                try {
-                    val addr = net.getByName(host)
-                    val s = net.socketFactory.createSocket()
-                    s.connect(InetSocketAddress(addr, port), 12000)
-                    s.tcpNoDelay = true
-                    return s
-                } catch (e: Exception) {
-                    // не вышло напрямую — идём обычным путём
-                }
+            // Для .ru и других явно выбранных прямых доменов используем ТОЛЬКО сотовую сеть.
+            // Если её нет или VPN запрещает обход, соединение завершается ошибкой:
+            // никаких незаметных переходов на Wi-Fi или обратно в VPN.
+            val net = cellularNetwork() ?: throw IOException(
+                "Для $host нужны включённые мобильные данные и доступная сотовая сеть без VPN"
+            )
+            try {
+                val addr = net.getAllByName(host).firstOrNull()
+                    ?: throw IOException("Не удалось разрешить адрес $host через мобильную сеть")
+                val s = net.socketFactory.createSocket()
+                s.connect(InetSocketAddress(addr, port), 12000)
+                s.tcpNoDelay = true
+                return s
+            } catch (e: Exception) {
+                throw IOException("Не удалось открыть $host напрямую через мобильную сеть. Проверь обход VPN.", e)
             }
         }
         val s = Socket()
@@ -225,26 +276,29 @@ class RouteProxy(private val ctx: Context, private val isDirect: (String) -> Boo
         return s
     }
 
-    // Сеть без VPN (Wi-Fi или мобильная).
+    // Возвращает только активную сотовую сеть без VPN. Wi-Fi здесь намеренно исключён.
     @Suppress("DEPRECATION")
-    private fun physicalNetwork(): Network? {
+    private fun cellularNetwork(): Network? {
+        cellularNetwork?.let { return it }
         val t = System.currentTimeMillis()
-        val c = cachedNet
-        if (c != null && t - cachedAt < 5000) return c
-        var best: Network? = null
+        val cached = cachedNet
+        if (cached != null && t - cachedAt < 5000) return cached
         try {
             val cm = ctx.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
-            for (n in cm.allNetworks) {
-                val caps = cm.getNetworkCapabilities(n) ?: continue
+            for (network in cm.allNetworks) {
+                val caps = cm.getNetworkCapabilities(network) ?: continue
+                if (!caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) continue
                 if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) continue
-                if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) continue
                 if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)) continue
-                if (best == null || caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) best = n
+                if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) continue
+                cachedNet = network
+                cachedAt = t
+                return network
             }
-        } catch (e: Exception) {
+        } catch (_: Exception) {
         }
-        cachedNet = best
+        cachedNet = null
         cachedAt = t
-        return best
+        return null
     }
 }
