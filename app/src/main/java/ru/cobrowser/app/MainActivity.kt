@@ -1851,14 +1851,16 @@ class MainActivity : Activity(), SyncBridge.Callback {
             sb.append("Перенаправление в WebView: ").append(if (proxyOk) "поддерживается" else "не поддерживается этой версией WebView").append("\n")
             sb.append("VPN на телефоне: ").append(if (vpn) "обнаружен" else "не обнаружен").append("\n\n")
             sb.append("IP обычным путём: ").append(ipDefault ?: "не удалось узнать").append("\n")
-            sb.append("IP напрямую (мимо VPN): ").append(ipDirect ?: "не удалось узнать").append("\n\n")
+            sb.append("IP через мобильную сеть (мимо VPN): ").append(ipDirect ?: "не удалось узнать").append("\n\n")
             if (ipDefault == null) {
                 sb.append("Нет доступа в интернет или сервис проверки недоступен.")
-            } else if (!vpn) {
-                sb.append("VPN не найден: все сайты и так ходят напрямую.")
             } else if (phys == null) {
                 sb.append("❌ Не найдена активная мобильная сеть. Для доменов .ru включи мобильные данные. Wi-Fi и VPN не будут использоваться как запасной маршрут.")
-            } else if (ipDirect != null && ipDirect != ipDefault) {
+            } else if (ipDirect == null) {
+                sb.append("❌ Не удалось проверить прямое подключение через мобильную сеть.")
+            } else if (!vpn) {
+                sb.append("Мобильная сеть доступна напрямую (").append(ipDirect).append("). VPN не обнаружен.")
+            } else if (ipDirect != ipDefault) {
                 sb.append("✅ Прямой маршрут через мобильные данные работает. Домены .ru будут открываться через этот IP (").append(ipDirect).append("), остальные пойдут обычным маршрутом.")
             } else {
                 sb.append("❌ Твой VPN не разрешает приложениям обходить его: весь трафик всё равно уходит в туннель, поэтому российские сайты видят иностранный IP.\n\n")
