@@ -1847,6 +1847,8 @@ class MainActivity : Activity(), SyncBridge.Callback {
             } catch (e: Exception) {
                 networkReport.append("Ошибка чтения сетей: ").append(e.javaClass.simpleName).append(": ").append(e.message)
             }
+            val proxyDiag = routeProxy?.cellularDiagnostics() ?: "RouteProxy не запущен"
+            val proxyIp = routeProxy?.probeCellularIp() ?: "RouteProxy не запущен"
             val ipDefault = fetchIp(null)
             val ipDirect = if (phys != null) fetchIp(phys) else null
             val proxyOk = WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)
@@ -1860,6 +1862,8 @@ class MainActivity : Activity(), SyncBridge.Callback {
             sb.append(if (networkReport.isEmpty()) "Список пуст" else networkReport.toString())
             sb.append("\\nIP обычным путём: ").append(ipDefault ?: "не удалось узнать").append("\\n")
             sb.append("IP через мобильную сеть: ").append(ipDirect ?: "не удалось узнать").append("\\n\\n")
+            sb.append("\\nДиагностика запроса мобильной сети:\\n").append(proxyDiag).append("\\n")
+            sb.append("Проверка IP через сеть прокси:\\n").append(proxyIp).append("\\n\\n")
             when {
                 phys == null -> sb.append("Мобильная сеть не видна приложению как отдельная сеть без VPN. Смотри признаки CELLULAR/NOT_VPN выше.")
                 ipDirect == null -> sb.append("Сотовая сеть обнаружена, но прямое подключение через неё не прошло.")
