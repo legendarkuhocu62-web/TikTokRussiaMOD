@@ -4,6 +4,8 @@ import android.content.Context
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
+import android.net.NetworkRequest
+import java.io.IOException
 import java.io.ByteArrayOutputStream
 import java.io.InputStream
 import java.io.OutputStream
@@ -16,27 +18,39 @@ import java.util.concurrent.Executors
 
 /** Какие сайты считаются «российскими» и ходят напрямую, мимо VPN. */
 object RuRoutes {
-    private val builtin = listOf(
-        ".ru", ".su", ".xn--p1ai", ".xn--80asehdb", ".xn--80aswg",
-        "vk.com", "vk.me", "vk-cdn.net", "vkuseraudio.net", "vkuservideo.net", "userapi.com", "mycdn.me",
-        "yandex.com", "yandex.net", "yandex.by", "yandex.kz", "yandex.uz", "yastatic.net", "yandexcloud.net",
-        "okko.tv", "ivi.tv", "wink.tv", "premier.one", "kinopoisk.net", "kodik.info", "kodik.biz", "kodik.cc"
+    // Только домены, названия которых опубликованы на официальной странице T2.
+    // Это начальный список основных доменов, а не гарантия покрытия всех CDN/поддоменов.
+    private val t2Whitelist = listOf(
+        "yandex.ru", "vk.com", "ok.ru", "mail.ru", "max.ru",
+        "rutube.ru", "kinopoisk.ru", "dzen.ru", "okko.tv", "ivi.ru", "premier.one",
+        "gosuslugi.ru", "gov.ru", "nalog.gov.ru", "mos.ru",
+        "lenta.ru", "gazeta.ru", "rbc.ru", "rambler.ru", "kommersant.ru",
+        "kp.ru", "iz.ru", "aif.ru", "rg.ru", "tass.ru", "ria.ru", "mk.ru",
+        "ctc.ru", "1tv.ru", "ntv.ru", "tnt-online.ru", "tv3.ru", "tvcenter.ru",
+        "5-tv.ru", "ren.tv", "mir24.tv", "otr-online.ru", "tvzvezda.ru"
     )
 
-    fun isDirect(host: String, extra: List<String>): Boolean {
+    private val builtin = listOf(
+        "vk.me", "vk-cdn.net", "vkuseraudio.net", "vkuservideo.net", "userapi.com", "mycdn.me",
+        "yandex.com", "yandex.net", "yandex.by", "yandex.kz", "yandex.uz", "yastatic.net", "yandexcloud.net",
+        "okko.tv", "ivi.tv", "wink.tv", "premier.one", "kinopoisk.net", "kodik.info", "kodik.biz", "kodik.cc",
+        // Video dependencies observed in the CTC player; this does not mean they are on T2's whitelist.
+        "api.vigo.ru", "mediavitrina.ru"
+    )
+
+    private fun matches(host: String, rules: List<String>): Boolean {
         val h = host.lowercase().trimEnd('.')
         if (h.isEmpty()) return false
-        for (rule in builtin + extra) {
-            val t = rule.trim().lowercase()
-            if (t.isEmpty()) continue
-            if (t.startsWith(".")) {
-                if (h.endsWith(t)) return true
-            } else if (h == t || h.endsWith(".$t")) {
-                return true
-            }
+        return rules.any { raw ->
+            val rule = raw.trim().lowercase().trimStart('.')
+            rule.isNotEmpty() && (h == rule || h.endsWith(".$rule"))
         }
-        return false
     }
+
+    fun isT2Whitelist(host: String): Boolean = matches(host, t2Whitelist)
+
+    fun isDirect(host: String, extra: List<String>): Boolean =
+        matches(host, builtin + extra)
 }
 
 /**
@@ -54,12 +68,24 @@ class RouteProxy(private val ctx: Context, private val isDirect: (String) -> Boo
     @Volatile
     private var cachedAt = 0L
 
+    @Volatile
+    private var cellularNetwork: Network? = null
+
+    private val cellularMonitor = java.lang.Object()
+
+    @Volatile
+    private var cellularCallback: ConnectivityManager.NetworkCallback? = null
+
+    @Volatile private var cellularStatus: String = "Запрос не выполнен"
+    @Volatile private var cellularLastError: String = ""
+
     @Synchronized
     fun start(): Int {
         val s = server
         if (s != null && !s.isClosed) return s.localPort
         val ss = ServerSocket(0, 64, InetAddress.getByName("127.0.0.1"))
         server = ss
+        requestCellularNetwork()
         pool.execute {
             try {
                 acceptLoop(ss)
@@ -76,6 +102,97 @@ class RouteProxy(private val ctx: Context, private val isDirect: (String) -> Boo
         } catch (e: Exception) {
         }
         server = null
+        try {
+            val cm = ctx.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+            cellularCallback?.let { cm.unregisterNetworkCallback(it) }
+        } catch (_: Exception) {
+        }
+        cellularCallback = null
+        cellularNetwork = null
+        cachedNet = null
+    }
+
+    private fun requestCellularNetwork() {
+        try {
+            val cm = ctx.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+            cellularCallback?.let { cm.unregisterNetworkCallback(it) }
+            val callback = object : ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: Network) {
+                    cellularStatus = "onAvailable: $network"
+                    updateCellularCandidate(cm, network)
+                }
+
+                override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
+                    cellularStatus = "onCapabilitiesChanged: $network; CELLULAR=${caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)}; INTERNET=${caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)}; NOT_VPN=${caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)}"
+                    updateCellularCandidate(cm, network, caps)
+                }
+
+                override fun onUnavailable() {
+                    cellularNetwork = null
+                    cellularStatus = "onUnavailable: Android не предоставил мобильную сеть"
+                    synchronized(cellularMonitor) { cellularMonitor.notifyAll() }
+                }
+
+                override fun onLost(network: Network) {
+                    if (cellularNetwork == network) cellularNetwork = null
+                    if (cachedNet == network) cachedNet = null
+                    synchronized(cellularMonitor) { cellularMonitor.notifyAll() }
+                }
+            }
+            cellularCallback = callback
+            val request = NetworkRequest.Builder()
+                .addTransportType(NetworkCapabilities.TRANSPORT_CELLULAR)
+                .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                .build()
+            cm.requestNetwork(request, callback)
+        } catch (e: Exception) {
+            cellularLastError = "${e.javaClass.simpleName}: ${e.message}"
+            cellularStatus = "requestNetwork exception"
+            cellularCallback = null
+            cellularNetwork = null
+        }
+    }
+
+    fun cellularDiagnostics(): String =
+        "Статус: $cellularStatus\\nСеть: ${cellularNetwork ?: "не получена"}\\nОшибка: ${cellularLastError.ifBlank { "нет" }}"
+
+    fun probeCellularIp(): String {
+        val net = cellularNetwork() ?: return "CELLULAR не получена. $cellularStatus"
+        val errors = ArrayList<String>()
+        for (endpoint in listOf("https://api.ipify.org", "https://ifconfig.me/ip", "https://icanhazip.com")) {
+            try {
+                val c = net.openConnection(URL(endpoint))
+                c.connectTimeout = 7000
+                c.readTimeout = 7000
+                val ip = c.getInputStream().bufferedReader().use { it.readText() }.trim()
+                if (ip.length in 7..45) return "IP через CELLULAR: $ip\\nСеть: $net"
+                errors.add("$endpoint: некорректный ответ")
+            } catch (e: Exception) {
+                errors.add("$endpoint: ${e.javaClass.simpleName}: ${e.message}")
+            }
+        }
+        return "Сеть получена ($net), IP-проверка не прошла:\\n" + errors.joinToString("\\n")
+    }
+
+    private fun updateCellularCandidate(
+        cm: ConnectivityManager,
+        network: Network,
+        supplied: NetworkCapabilities? = null
+    ) {
+        val caps = supplied ?: cm.getNetworkCapabilities(network) ?: return
+        val valid = caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) &&
+            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+        if (valid) {
+            cellularStatus = "Сотовая сеть доступна: $network"
+            cellularNetwork = network
+            cachedNet = network
+            cachedAt = System.currentTimeMillis()
+        } else if (cellularNetwork == network) {
+            cellularNetwork = null
+            cachedNet = null
+        }
+        synchronized(cellularMonitor) { cellularMonitor.notifyAll() }
     }
 
     private fun acceptLoop(ss: ServerSocket) {
@@ -204,8 +321,24 @@ class RouteProxy(private val ctx: Context, private val isDirect: (String) -> Boo
         }
     }
 
+    fun routeDescription(host: String): String = when {
+        RuRoutes.isT2Whitelist(host) -> "домен T2-списка; фактический маршрут зависит от системной сети"
+        isDirect(host) -> "запрошен прямой маршрут через физическую сеть; фактическое подключение нужно проверять"
+        else -> "обычный системный маршрут (может идти через VPN)"
+    }
+
     private fun open(host: String, port: Int): Socket {
+        if (RuRoutes.isT2Whitelist(host)) {
+            // Белый список T2 работает на обычном маршруте SIM-карты.
+            // Не привязываем сокет к Network: это вызывало EPERM и не добавляет домен
+            // в список оператора. Для штатной работы T2 просит выключить VPN.
+            val s = Socket()
+            s.connect(InetSocketAddress(host, port), 12000)
+            s.tcpNoDelay = true
+            return s
+        }
         if (isDirect(host)) {
+            // Для остальных ранее настроенных прямых сервисов сохраняем прежний маршрут.
             val net = physicalNetwork()
             if (net != null) {
                 try {
@@ -214,8 +347,8 @@ class RouteProxy(private val ctx: Context, private val isDirect: (String) -> Boo
                     s.connect(InetSocketAddress(addr, port), 12000)
                     s.tcpNoDelay = true
                     return s
-                } catch (e: Exception) {
-                    // не вышло напрямую — идём обычным путём
+                } catch (_: Exception) {
+                    // Сохраняем прежнее поведение для не-.ru доменов.
                 }
             }
         }
@@ -225,26 +358,65 @@ class RouteProxy(private val ctx: Context, private val isDirect: (String) -> Boo
         return s
     }
 
-    // Сеть без VPN (Wi-Fi или мобильная).
+    private fun isRuDomain(host: String): Boolean {
+        val normalized = host.lowercase().trimEnd('.')
+        return normalized == "ru" || normalized.endsWith(".ru")
+    }
+
+    // Сохраняем прежний выбор физической сети для других прямых сервисов.
     @Suppress("DEPRECATION")
     private fun physicalNetwork(): Network? {
         val t = System.currentTimeMillis()
-        val c = cachedNet
-        if (c != null && t - cachedAt < 5000) return c
+        val cached = cachedNet
+        if (cached != null && t - cachedAt < 5000) return cached
         var best: Network? = null
         try {
             val cm = ctx.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
-            for (n in cm.allNetworks) {
-                val caps = cm.getNetworkCapabilities(n) ?: continue
+            for (network in cm.allNetworks) {
+                val caps = cm.getNetworkCapabilities(network) ?: continue
                 if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) continue
                 if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) continue
                 if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)) continue
-                if (best == null || caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) best = n
+                if (best == null || caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) best = network
             }
-        } catch (e: Exception) {
+        } catch (_: Exception) {
         }
         cachedNet = best
         cachedAt = t
         return best
+    }
+
+    // Возвращает только подтверждённую сотовую сеть. Не использует общий cachedNet:
+    // он предназначен для других прямых маршрутов и мог содержать Wi-Fi.
+    @Suppress("DEPRECATION")
+    private fun cellularNetwork(): Network? {
+        cellularNetwork?.let { return it }
+        val deadline = System.currentTimeMillis() + 12000L
+        while (System.currentTimeMillis() < deadline) {
+            try {
+                val cm = ctx.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+                for (network in cm.allNetworks) {
+                    val caps = cm.getNetworkCapabilities(network) ?: continue
+                    if (!caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) continue
+                    if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) continue
+                    if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)) continue
+                    cellularNetwork = network
+                    return network
+                }
+            } catch (_: Exception) {
+            }
+            val remaining = deadline - System.currentTimeMillis()
+            if (remaining <= 0L) break
+            try {
+                synchronized(cellularMonitor) {
+                    cellularMonitor.wait(minOf(remaining, 1000L))
+                }
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+                return null
+            }
+            cellularNetwork?.let { return it }
+        }
+        return null
     }
 }

@@ -206,6 +206,7 @@ class MainActivity : Activity(), SyncBridge.Callback {
     private var lastFileUrl: String? = null
     private var lastFileAt = 0L
     private val mediaReq = HashMap<String, Pair<String?, String?>>()
+    private val observedHosts = LinkedHashMap<String, Int>()
 
     // --- зеркалирование экрана ---
     private lateinit var pinBtn: TextView
@@ -255,6 +256,7 @@ class MainActivity : Activity(), SyncBridge.Callback {
     override fun onDestroy() {
         super.onDestroy()
         releasePlayer()
+        routeProxy?.stop()
         bridge.destroy()
         web.destroy()
     }
@@ -399,7 +401,7 @@ class MainActivity : Activity(), SyncBridge.Callback {
         col.addView(resumeBtn, lp(24))
 
         val sw = Switch(this)
-        sw.text = "🇷🇺 Российские сайты напрямую, мимо VPN"
+        sw.text = "🇷🇺 Белый список T2 — сеть SIM"
         sw.setTextColor(Color.WHITE)
         sw.textSize = 15f
         sw.isChecked = prefs.getBoolean("route_ru", true)
@@ -701,6 +703,14 @@ class MainActivity : Activity(), SyncBridge.Callback {
             private fun interceptMedia(request: WebResourceRequest?) {
                 val r = request ?: return
                 val url = r.url.toString()
+                // Record hostnames only; MSE/blob players may not expose .mp4/.m3u8 URLs.
+                if (!r.isForMainFrame) {
+                    val host = r.url.host?.lowercase(Locale.ROOT)
+                    if (!host.isNullOrBlank()) handler.post {
+                        observedHosts[host] = (observedHosts[host] ?: 0) + 1
+                        while (observedHosts.size > 80) observedHosts.remove(observedHosts.keys.first())
+                    }
+                }
                 val low = url.substringBefore('#').lowercase(Locale.ROOT)
                 val path = low.substringBefore('?')
                 val manifest = path.endsWith(".m3u8") || path.endsWith(".mpd") || low.contains(".m3u8?")
@@ -835,7 +845,26 @@ class MainActivity : Activity(), SyncBridge.Callback {
             sb.append("Страница: ").append(if (currentUrl.isEmpty()) "—" else currentUrl.take(60)).append("\n")
             sb.append("Режим: ")
                 .append(if (liveOn) "живая картинка (📡)" else if (streamUrl != null) "прямой файл (🎞)" else "видео не найдено")
-                .append("\n\n")
+                .append("\\n\\n")
+            sb.append("Сетевые адреса видеопотока (без параметров URL):\\n")
+            val mediaHosts = LinkedHashSet<String>()
+            for (host in observedHosts.keys.toList().asReversed()) mediaHosts.add(host)
+            for (u in mediaReq.keys.toList().takeLast(40).asReversed()) {
+                try { mediaHosts.add(URL(u).host.lowercase(Locale.ROOT)) } catch (_: Exception) {}
+            }
+            if (streamUrl != null) {
+                try { mediaHosts.add(URL(streamUrl!!).host.lowercase(Locale.ROOT)) } catch (_: Exception) {}
+            }
+            if (mediaHosts.isEmpty()) {
+                sb.append("Пока не обнаружены. Открой страницу и запусти видео, затем повтори проверку.\\n")
+            } else {
+                for (host in mediaHosts.take(24)) {
+                    sb.append("• ").append(host).append(" · запросов: ").append(observedHosts[host] ?: 1).append(" — ")
+                        .append(routeProxy?.routeDescription(host) ?: "прокси выключен")
+                        .append("\\n")
+                }
+            }
+            sb.append("\\nПримечание: маршрут показывает только путь соединения. Он не меняет регион/IP и не снимает географические ограничения самого видеосервиса.\\n\\n")
             if (diagLines.isEmpty()) {
                 sb.append("Скрипт на странице не ответил. Возможно, страница ещё грузится или в неё не удалось добавить скрипт.")
             } else {
@@ -1802,7 +1831,7 @@ class MainActivity : Activity(), SyncBridge.Callback {
         et.setHintTextColor(0xFF8A8AA0.toInt())
         AlertDialog.Builder(this)
             .setTitle("Домены напрямую")
-            .setMessage("Сайты .ru, .su, .рф, ВК, Яндекс и другие российские уже включены. Добавь свои:")
+            .setMessage("Белый список T2 содержит только ресурсы, разрешённые оператором. Добавь дополнительные домены:")
             .setView(et)
             .setPositiveButton("Сохранить") { _, _ ->
                 val raw = et.text.toString()
@@ -1817,49 +1846,58 @@ class MainActivity : Activity(), SyncBridge.Callback {
     private fun checkRouting() {
         val dlg = AlertDialog.Builder(this)
             .setTitle("Проверка маршрутизации")
-            .setMessage("Проверяю, подожди несколько секунд…")
+            .setMessage("Проверяю доступные сети, подожди…")
             .setPositiveButton("Закрыть", null)
             .show()
         thread {
             var vpn = false
             var phys: Network? = null
+            val networkReport = StringBuilder()
             try {
                 val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
                 @Suppress("DEPRECATION")
                 for (n in cm.allNetworks) {
                     val caps = cm.getNetworkCapabilities(n) ?: continue
-                    if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
-                        vpn = true
-                    } else if (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
-                        caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
-                    ) {
-                        if (phys == null || caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) phys = n
+                    val cellular = caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)
+                    val isVpn = caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+                    if (isVpn) vpn = true
+                    if (cellular && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+                        caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)) {
+                        phys = n
                     }
+                    networkReport.append("- ")
+                        .append(if (cellular) "CELLULAR" else if (isVpn) "VPN" else if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) "WIFI" else "OTHER")
+                        .append("; INTERNET=").append(caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET))
+                        .append("; NOT_VPN=").append(caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN))
+                        .append("; VALIDATED=").append(caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED))
+                        .append("\\n")
                 }
             } catch (e: Exception) {
+                networkReport.append("Ошибка чтения сетей: ").append(e.javaClass.simpleName).append(": ").append(e.message)
             }
+            val proxyDiag = routeProxy?.cellularDiagnostics() ?: "RouteProxy не запущен"
+            val proxyIp = routeProxy?.probeCellularIp() ?: "RouteProxy не запущен"
             val ipDefault = fetchIp(null)
             val ipDirect = if (phys != null) fetchIp(phys) else null
             val proxyOk = WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)
             val on = prefs.getBoolean("route_ru", true)
 
             val sb = StringBuilder()
-            sb.append("Маршрутизация РФ: ").append(if (on) "включена" else "выключена").append("\n")
-            sb.append("Перенаправление в WebView: ").append(if (proxyOk) "поддерживается" else "не поддерживается этой версией WebView").append("\n")
-            sb.append("VPN на телефоне: ").append(if (vpn) "обнаружен" else "не обнаружен").append("\n\n")
-            sb.append("IP обычным путём: ").append(ipDefault ?: "не удалось узнать").append("\n")
-            sb.append("IP напрямую (мимо VPN): ").append(ipDirect ?: "не удалось узнать").append("\n\n")
-            if (ipDefault == null) {
-                sb.append("Нет доступа в интернет или сервис проверки недоступен.")
-            } else if (!vpn) {
-                sb.append("VPN не найден: все сайты и так ходят напрямую.")
-            } else if (ipDirect != null && ipDirect != ipDefault) {
-                sb.append("✅ Обход работает. Российские сайты увидят твой настоящий IP (").append(ipDirect).append("), остальные пойдут через VPN.")
-            } else {
-                sb.append("❌ Твой VPN не разрешает приложениям обходить его: весь трафик всё равно уходит в туннель, поэтому российские сайты видят иностранный IP.\n\n")
-                sb.append("Это нельзя исправить внутри приложения. Что можно сделать в самом VPN-приложении:\n")
-                sb.append("1) включить раздельное туннелирование / маршрутизацию: российские сайты (домены .ru, geoip RU) — напрямую, мимо VPN;\n")
-                sb.append("2) или добавить CoBrowser в исключения VPN (тогда всё приложение пойдёт напрямую, а YouTube без VPN может не открываться).")
+            sb.append("Маршрутизация РФ: ").append(if (on) "включена" else "выключена").append("\\n")
+            sb.append("Перенаправление в WebView: ").append(if (proxyOk) "поддерживается" else "не поддерживается").append("\\n")
+            sb.append("VPN на телефоне: ").append(if (vpn) "обнаружен" else "не обнаружен").append("\\n")
+            sb.append("Сети, видимые Android:").append("\\n")
+            sb.append(if (networkReport.isEmpty()) "Список пуст" else networkReport.toString())
+            sb.append("\\nIP обычным путём: ").append(ipDefault ?: "не удалось узнать").append("\\n")
+            sb.append("IP через мобильную сеть: ").append(ipDirect ?: "не удалось узнать").append("\\n\\n")
+            sb.append("\\nДиагностика запроса мобильной сети:\\n").append(proxyDiag).append("\\n")
+            sb.append("Проверка IP через сеть прокси:\\n").append(proxyIp).append("\\n\\n")
+            when {
+                phys == null -> sb.append("Мобильная сеть не видна приложению как отдельная сеть без VPN. Смотри признаки CELLULAR/NOT_VPN выше.")
+                ipDirect == null -> sb.append("Сотовая сеть обнаружена, но прямое подключение через неё не прошло.")
+                !vpn -> sb.append("Мобильная сеть доступна напрямую: ").append(ipDirect)
+                ipDefault != ipDirect -> sb.append("Прямой маршрут через мобильную сеть подтверждён: ").append(ipDirect)
+                else -> sb.append("IP совпадает с обычным маршрутом. Обход VPN пока не подтверждён.")
             }
             runOnUiThread { dlg.setMessage(sb.toString()) }
         }
@@ -1881,7 +1919,7 @@ class MainActivity : Activity(), SyncBridge.Callback {
         return null
     }
 
-    // Российские сайты ходят напрямую (мимо VPN), остальные — как обычно.
+    // Домены .ru и другие выбранные прямые домены идут через мобильную сеть, остальные — обычным маршрутом.
     private fun applyRouting(on: Boolean) {
         try {
             if (on) {
