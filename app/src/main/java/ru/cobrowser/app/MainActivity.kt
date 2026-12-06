@@ -1818,28 +1818,34 @@ class MainActivity : Activity(), SyncBridge.Callback {
     private fun checkRouting() {
         val dlg = AlertDialog.Builder(this)
             .setTitle("Проверка маршрутизации")
-            .setMessage("Проверяю, подожди несколько секунд…")
+            .setMessage("Проверяю доступные сети, подожди…")
             .setPositiveButton("Закрыть", null)
             .show()
         thread {
             var vpn = false
             var phys: Network? = null
+            val networkReport = StringBuilder()
             try {
                 val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
                 @Suppress("DEPRECATION")
                 for (n in cm.allNetworks) {
                     val caps = cm.getNetworkCapabilities(n) ?: continue
-                    if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
-                        vpn = true
-                    } else if (caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) &&
-                        caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
-                        caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN) &&
-                        caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
-                    ) {
+                    val cellular = caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)
+                    val isVpn = caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+                    if (isVpn) vpn = true
+                    if (cellular && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+                        caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)) {
                         phys = n
                     }
+                    networkReport.append("- ")
+                        .append(if (cellular) "CELLULAR" else if (isVpn) "VPN" else if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) "WIFI" else "OTHER")
+                        .append("; INTERNET=").append(caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET))
+                        .append("; NOT_VPN=").append(caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN))
+                        .append("; VALIDATED=").append(caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED))
+                        .append("\\n")
                 }
             } catch (e: Exception) {
+                networkReport.append("Ошибка чтения сетей: ").append(e.javaClass.simpleName).append(": ").append(e.message)
             }
             val ipDefault = fetchIp(null)
             val ipDirect = if (phys != null) fetchIp(phys) else null
@@ -1847,26 +1853,19 @@ class MainActivity : Activity(), SyncBridge.Callback {
             val on = prefs.getBoolean("route_ru", true)
 
             val sb = StringBuilder()
-            sb.append("Маршрутизация РФ: ").append(if (on) "включена" else "выключена").append("\n")
-            sb.append("Перенаправление в WebView: ").append(if (proxyOk) "поддерживается" else "не поддерживается этой версией WebView").append("\n")
-            sb.append("VPN на телефоне: ").append(if (vpn) "обнаружен" else "не обнаружен").append("\n\n")
-            sb.append("IP обычным путём: ").append(ipDefault ?: "не удалось узнать").append("\n")
-            sb.append("IP через мобильную сеть (мимо VPN): ").append(ipDirect ?: "не удалось узнать").append("\n\n")
-            if (ipDefault == null) {
-                sb.append("Нет доступа в интернет или сервис проверки недоступен.")
-            } else if (phys == null) {
-                sb.append("❌ Не найдена активная мобильная сеть. Для доменов .ru включи мобильные данные. Wi-Fi и VPN не будут использоваться как запасной маршрут.")
-            } else if (ipDirect == null) {
-                sb.append("❌ Не удалось проверить прямое подключение через мобильную сеть.")
-            } else if (!vpn) {
-                sb.append("Мобильная сеть доступна напрямую (").append(ipDirect).append("). VPN не обнаружен.")
-            } else if (ipDirect != ipDefault) {
-                sb.append("✅ Прямой маршрут через мобильные данные работает. Домены .ru будут открываться через этот IP (").append(ipDirect).append("), остальные пойдут обычным маршрутом.")
-            } else {
-                sb.append("❌ Твой VPN не разрешает приложениям обходить его: весь трафик всё равно уходит в туннель, поэтому российские сайты видят иностранный IP.\n\n")
-                sb.append("Это нельзя исправить внутри приложения. Что можно сделать в самом VPN-приложении:\n")
-                sb.append("1) включить раздельное туннелирование / маршрутизацию: российские сайты (домены .ru, geoip RU) — напрямую, мимо VPN;\n")
-                sb.append("2) или добавить CoBrowser в исключения VPN (тогда всё приложение пойдёт напрямую, а YouTube без VPN может не открываться).")
+            sb.append("Маршрутизация РФ: ").append(if (on) "включена" else "выключена").append("\\n")
+            sb.append("Перенаправление в WebView: ").append(if (proxyOk) "поддерживается" else "не поддерживается").append("\\n")
+            sb.append("VPN на телефоне: ").append(if (vpn) "обнаружен" else "не обнаружен").append("\\n")
+            sb.append("Сети, видимые Android:").append("\\n")
+            sb.append(if (networkReport.isEmpty()) "Список пуст" else networkReport.toString())
+            sb.append("\\nIP обычным путём: ").append(ipDefault ?: "не удалось узнать").append("\\n")
+            sb.append("IP через мобильную сеть: ").append(ipDirect ?: "не удалось узнать").append("\\n\\n")
+            when {
+                phys == null -> sb.append("Мобильная сеть не видна приложению как отдельная сеть без VPN. Смотри признаки CELLULAR/NOT_VPN выше.")
+                ipDirect == null -> sb.append("Сотовая сеть обнаружена, но прямое подключение через неё не прошло.")
+                !vpn -> sb.append("Мобильная сеть доступна напрямую: ").append(ipDirect)
+                ipDefault != ipDirect -> sb.append("Прямой маршрут через мобильную сеть подтверждён: ").append(ipDirect)
+                else -> sb.append("IP совпадает с обычным маршрутом. Обход VPN пока не подтверждён.")
             }
             runOnUiThread { dlg.setMessage(sb.toString()) }
         }
