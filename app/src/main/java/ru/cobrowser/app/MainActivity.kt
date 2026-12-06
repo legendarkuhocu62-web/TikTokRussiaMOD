@@ -206,6 +206,7 @@ class MainActivity : Activity(), SyncBridge.Callback {
     private var lastFileUrl: String? = null
     private var lastFileAt = 0L
     private val mediaReq = HashMap<String, Pair<String?, String?>>()
+    private val observedHosts = LinkedHashMap<String, Int>()
 
     // --- зеркалирование экрана ---
     private lateinit var pinBtn: TextView
@@ -702,6 +703,14 @@ class MainActivity : Activity(), SyncBridge.Callback {
             private fun interceptMedia(request: WebResourceRequest?) {
                 val r = request ?: return
                 val url = r.url.toString()
+                // Record hostnames only; MSE/blob players may not expose .mp4/.m3u8 URLs.
+                if (!r.isForMainFrame) {
+                    val host = r.url.host?.lowercase(Locale.ROOT)
+                    if (!host.isNullOrBlank()) handler.post {
+                        observedHosts[host] = (observedHosts[host] ?: 0) + 1
+                        while (observedHosts.size > 80) observedHosts.remove(observedHosts.keys.first())
+                    }
+                }
                 val low = url.substringBefore('#').lowercase(Locale.ROOT)
                 val path = low.substringBefore('?')
                 val manifest = path.endsWith(".m3u8") || path.endsWith(".mpd") || low.contains(".m3u8?")
@@ -839,6 +848,7 @@ class MainActivity : Activity(), SyncBridge.Callback {
                 .append("\\n\\n")
             sb.append("Сетевые адреса видеопотока (без параметров URL):\\n")
             val mediaHosts = LinkedHashSet<String>()
+            for (host in observedHosts.keys.toList().asReversed()) mediaHosts.add(host)
             for (u in mediaReq.keys.toList().takeLast(40).asReversed()) {
                 try { mediaHosts.add(URL(u).host.lowercase(Locale.ROOT)) } catch (_: Exception) {}
             }
@@ -848,8 +858,8 @@ class MainActivity : Activity(), SyncBridge.Callback {
             if (mediaHosts.isEmpty()) {
                 sb.append("Пока не обнаружены. Открой страницу и запусти видео, затем повтори проверку.\\n")
             } else {
-                for (host in mediaHosts.take(12)) {
-                    sb.append("• ").append(host).append(" — ")
+                for (host in mediaHosts.take(24)) {
+                    sb.append("• ").append(host).append(" · запросов: ").append(observedHosts[host] ?: 1).append(" — ")
                         .append(routeProxy?.routeDescription(host) ?: "прокси выключен")
                         .append("\\n")
                 }
