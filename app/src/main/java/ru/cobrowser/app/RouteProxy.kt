@@ -33,7 +33,9 @@ object RuRoutes {
     private val builtin = listOf(
         "vk.me", "vk-cdn.net", "vkuseraudio.net", "vkuservideo.net", "userapi.com", "mycdn.me",
         "yandex.com", "yandex.net", "yandex.by", "yandex.kz", "yandex.uz", "yastatic.net", "yandexcloud.net",
-        "okko.tv", "ivi.tv", "wink.tv", "premier.one", "kinopoisk.net", "kodik.info", "kodik.biz", "kodik.cc"
+        "okko.tv", "ivi.tv", "wink.tv", "premier.one", "kinopoisk.net", "kodik.info", "kodik.biz", "kodik.cc",
+        // Video dependencies observed in the CTC player; this does not mean they are on T2's whitelist.
+        "api.vigo.ru", "mediavitrina.ru"
     )
 
     private fun matches(host: String, rules: List<String>): Boolean {
@@ -320,9 +322,9 @@ class RouteProxy(private val ctx: Context, private val isDirect: (String) -> Boo
     }
 
     fun routeDescription(host: String): String = when {
-        RuRoutes.isT2Whitelist(host) -> "обычный маршрут SIM (доступ зависит от белого списка T2)"
-        isDirect(host) -> "отдельная физическая сеть (не VPN)"
-        else -> "обычный системный маршрут (при VPN может идти через VPN)"
+        RuRoutes.isT2Whitelist(host) -> "домен T2-списка; фактический маршрут зависит от системной сети"
+        isDirect(host) -> "запрошен прямой маршрут через физическую сеть; фактическое подключение нужно проверять"
+        else -> "обычный системный маршрут (может идти через VPN)"
     }
 
     private fun open(host: String, port: Int): Socket {
