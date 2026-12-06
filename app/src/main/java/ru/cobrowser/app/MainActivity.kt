@@ -255,6 +255,7 @@ class MainActivity : Activity(), SyncBridge.Callback {
     override fun onDestroy() {
         super.onDestroy()
         releasePlayer()
+        routeProxy?.stop()
         bridge.destroy()
         web.destroy()
     }
