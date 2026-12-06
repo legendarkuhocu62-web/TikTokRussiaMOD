@@ -252,10 +252,9 @@ class RouteProxy(private val ctx: Context, private val isDirect: (String) -> Boo
     }
 
     private fun open(host: String, port: Int): Socket {
-        if (isDirect(host)) {
-            // Для .ru и других явно выбранных прямых доменов используем ТОЛЬКО сотовую сеть.
-            // Если её нет или VPN запрещает обход, соединение завершается ошибкой:
-            // никаких незаметных переходов на Wi-Fi или обратно в VPN.
+        if (isRuDomain(host)) {
+            // Только домены .ru принудительно идут через мобильную сеть без VPN.
+            // Нет мобильной сети — завершаем соединение, не переключаясь на Wi-Fi/VPN.
             val net = cellularNetwork() ?: throw IOException(
                 "Для $host нужны включённые мобильные данные и доступная сотовая сеть без VPN"
             )
@@ -270,10 +269,53 @@ class RouteProxy(private val ctx: Context, private val isDirect: (String) -> Boo
                 throw IOException("Не удалось открыть $host напрямую через мобильную сеть. Проверь обход VPN.", e)
             }
         }
+        if (isDirect(host)) {
+            // Для остальных ранее настроенных прямых сервисов сохраняем прежний маршрут.
+            val net = physicalNetwork()
+            if (net != null) {
+                try {
+                    val addr = net.getByName(host)
+                    val s = net.socketFactory.createSocket()
+                    s.connect(InetSocketAddress(addr, port), 12000)
+                    s.tcpNoDelay = true
+                    return s
+                } catch (_: Exception) {
+                    // Сохраняем прежнее поведение для не-.ru доменов.
+                }
+            }
+        }
         val s = Socket()
         s.connect(InetSocketAddress(host, port), 12000)
         s.tcpNoDelay = true
         return s
+    }
+
+    private fun isRuDomain(host: String): Boolean {
+        val normalized = host.lowercase().trimEnd('.')
+        return normalized == "ru" || normalized.endsWith(".ru")
+    }
+
+    // Сохраняем прежний выбор физической сети для других прямых сервисов.
+    @Suppress("DEPRECATION")
+    private fun physicalNetwork(): Network? {
+        val t = System.currentTimeMillis()
+        val cached = cachedNet
+        if (cached != null && t - cachedAt < 5000) return cached
+        var best: Network? = null
+        try {
+            val cm = ctx.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+            for (network in cm.allNetworks) {
+                val caps = cm.getNetworkCapabilities(network) ?: continue
+                if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) continue
+                if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) continue
+                if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)) continue
+                if (best == null || caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) best = network
+            }
+        } catch (_: Exception) {
+        }
+        cachedNet = best
+        cachedAt = t
+        return best
     }
 
     // Возвращает только активную сотовую сеть без VPN. Wi-Fi здесь намеренно исключён.
