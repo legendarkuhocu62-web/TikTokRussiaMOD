@@ -5,6 +5,7 @@ on:
   push:
     paths:
       - '.github/workflows/max-deep-audit.yml'
+      - '.github/max-deep-audit-trigger.txt'
 
 permissions:
   contents: read
