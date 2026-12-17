@@ -1,0 +1,1 @@
+Trigger a fresh MAX static security audit using the latest workflow revision.
