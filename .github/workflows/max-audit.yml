@@ -5,6 +5,7 @@ on:
   push:
     paths:
       - ".github/workflows/max-audit.yml"
+      - ".github/max-audit-trigger.txt"
 
 permissions:
   contents: read
@@ -37,6 +38,7 @@ jobs:
           from io import BytesIO
           from pathlib import PurePosixPath
           from androguard.core.apk import APK
+          from androguard.misc import AnalyzeAPK
 
           ROOT = "max.zip"
           MAX_DEPTH = 5
@@ -82,14 +84,17 @@ jobs:
                       item["signature_status"] = "signature material detected; cryptographic verification not performed"
                   item["manifest_parse"] = "success"
                   dex_strings = set()
-                  for dex in (a.get_all_dex() or []):
-                      dex_strings.update(strings_from(dex))
-                  # Scan all APK entries too, including native libraries and assets.
+                  try:
+                      _, _, dx = AnalyzeAPK(path)
+                      dex_strings = {s.get_value() for s in dx.get_strings() if s.get_value()}
+                  except Exception as e:
+                      item["dex_scan_error"] = str(e)[:300]
                   with zipfile.ZipFile(BytesIO(data)) as z:
-                      for n in z.namelist():
-                          if n.endswith((".dex", ".so")):
-                              try: dex_strings.update(strings_from(z.read(n)))
-                              except Exception: pass
+                      item["signature_files"] = [
+                          n for n in z.namelist()
+                          if n.upper().startswith("META-INF/") and
+                          n.upper().endswith((".RSA", ".DSA", ".EC", ".SF"))
+                      ]
                   patterns = {
                       "contacts_api": r"ContactsContract|READ_CONTACTS|WRITE_CONTACTS|contactsSync|ContactsProvider",
                       "location_api": r"getLastKnownLocation|requestLocationUpdates|FusedLocationProvider|ACCESS_FINE_LOCATION|ACCESS_COARSE_LOCATION|liveLocation",
