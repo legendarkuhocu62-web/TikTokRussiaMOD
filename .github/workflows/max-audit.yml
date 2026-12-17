@@ -49,10 +49,10 @@ jobs:
 
           def strings_from(data):
               out = set()
-              for b in re.findall(rb"[\\x20-\\x7e]{5,}", data):
+              for b in re.findall(rb"[\x20-\x7e]{5,}", data):
                   try: out.add(b.decode("utf-8", "ignore"))
                   except Exception: pass
-              for b in re.findall(rb"(?:[\\x20-\\x7e]\\x00){5,}", data):
+              for b in re.findall(rb"(?:[\x20-\x7e]\\x00){5,}", data):
                   try: out.add(b.decode("utf-16le", "ignore"))
                   except Exception: pass
               return out
@@ -94,24 +94,24 @@ jobs:
                       "contacts_api": r"ContactsContract|READ_CONTACTS|WRITE_CONTACTS|contactsSync|ContactsProvider",
                       "location_api": r"getLastKnownLocation|requestLocationUpdates|FusedLocationProvider|ACCESS_FINE_LOCATION|ACCESS_COARSE_LOCATION|liveLocation",
                       "microphone_api": r"RECORD_AUDIO|MediaRecorder|AudioRecord|getUserMedia",
-                      "camera_api": r"android\\.hardware\\.Camera|Camera2|CAMERA|VideoCapturer",
+                      "camera_api": r"android\.hardware\.Camera|Camera2|CAMERA|VideoCapturer",
                       "accessibility_api": r"BIND_ACCESSIBILITY_SERVICE|AccessibilityService",
-                      "sms_api": r"READ_SMS|RECEIVE_SMS|SEND_SMS|Telephony\\.Sms",
-                      "call_log_api": r"READ_CALL_LOG|WRITE_CALL_LOG|CallLog\\.Calls",
+                      "sms_api": r"READ_SMS|RECEIVE_SMS|SEND_SMS|Telephony\.Sms",
+                      "call_log_api": r"READ_CALL_LOG|WRITE_CALL_LOG|CallLog\.Calls",
                       "screen_capture_api": r"MediaProjection|createScreenCaptureIntent",
                       "clipboard_api": r"ClipboardManager|getPrimaryClip",
                       "device_identifiers": r"ANDROID_ID|AdvertisingIdClient|AppSetId|OAID|IMEI|TelephonyManager",
-                      "dynamic_code_loading": r"DexClassLoader|PathClassLoader|InMemoryDexClassLoader|System\\.loadLibrary",
+                      "dynamic_code_loading": r"DexClassLoader|PathClassLoader|InMemoryDexClassLoader|System\.loadLibrary",
                       "webview_bridge": r"addJavascriptInterface|setJavaScriptEnabled",
-                      "root_or_debug_checks": r"su\\.bin|magisk|Frida|Xposed|isDebuggerConnected",
+                      "root_or_debug_checks": r"su\.bin|magisk|Frida|Xposed|isDebuggerConnected",
                   }
                   matched = {}
-                  all_text = "\\n".join(dex_strings)
+                  all_text = "\n".join(dex_strings)
                   for label, pat in patterns.items():
                       hits = sorted({s[:240] for s in dex_strings if re.search(pat, s, re.I)})
                       if hits: matched[label] = hits[:30]
-                  urls = sorted(set(re.findall(r"https?://[^\\s\\\"'<>]{4,250}", all_text, re.I)))
-                  domains = sorted(set(re.findall(r"(?<![A-Za-z0-9.-])(?:[A-Za-z0-9-]+\\.)+[A-Za-z]{2,}(?![A-Za-z0-9.-])", all_text)))
+                  urls = sorted(set(re.findall(r"https?://[^\s\\"'<>]{4,250}", all_text, re.I)))
+                  domains = sorted(set(re.findall(r"(?<![A-Za-z0-9.-])(?:[A-Za-z0-9-]+\.)+[A-Za-z]{2,}(?![A-Za-z0-9.-])", all_text)))
                   item["code_indicators"] = matched
                   item["urls"] = urls[:250]
                   item["domains"] = domains[:300]
@@ -136,7 +136,7 @@ jobs:
                   if bad: findings.append(f"CRC error in {prefix}: {bad}")
                   for info in z.infolist():
                       if info.is_dir(): continue
-                      name = f"{prefix}!/{info.filename}" if prefix else info.filename
+                      name = (prefix + "!/" + info.filename) if prefix else info.filename
                       inventory.append({"file": name, "size": info.file_size})
                       if info.file_size > 250 * 1024 * 1024:
                           findings.append(f"Skipped unusually large entry: {name} ({info.file_size} bytes)")
@@ -170,35 +170,35 @@ jobs:
           }
           with open("max-audit.json", "w") as f: json.dump(report, f, indent=2, ensure_ascii=False)
           with open("max-audit.md", "w") as f:
-              f.write("# MAX static security audit\\n\\n")
-              f.write(f"- Archive SHA-256: `{root_hash}`\\n")
-              f.write(f"- Archive size: {len(archive)} bytes\\n")
-              f.write(f"- Files inventoried: {len(inventory)}\\n")
-              f.write(f"- APK files found: {len(apk_reports)}\\n\\n")
-              f.write("> Static analysis only. Findings are indicators, not proof of spying or data exfiltration.\\n\\n")
+              f.write("# MAX static security audit\n\n")
+              f.write(f"- Archive SHA-256: `{root_hash}`\n")
+              f.write(f"- Archive size: {len(archive)} bytes\n")
+              f.write(f"- Files inventoried: {len(inventory)}\n")
+              f.write(f"- APK files found: {len(apk_reports)}\n\n")
+              f.write("> Static analysis only. Findings are indicators, not proof of spying or data exfiltration.\n\n")
               for i, a in enumerate(apk_reports, 1):
-                  f.write(f"## APK {i}: {a['file']}\\n\\n")
+                  f.write(f"## APK {i}: {a['file']}\n\n")
                   for k in ("package","version_name","version_code","min_sdk","target_sdk","signature_status","manifest_parse"):
-                      if k in a: f.write(f"- {k}: {a[k]}\\n")
-                  f.write("\\n### Permissions\\n")
-                  for p in a.get("permissions", []): f.write(f"- `{p}`\\n")
-                  f.write("\\n### Components\\n")
+                      if k in a: f.write(f"- {k}: {a[k]}\n")
+                  f.write("\n### Permissions\n")
+                  for p in a.get("permissions", []): f.write(f"- `{p}`\n")
+                  f.write("\n### Components\n")
                   for k in ("activities","services","receivers","providers"):
-                      f.write(f"\\n**{k}:**\\n")
-                      for v in a.get(k, []): f.write(f"- `{v}`\\n")
-                  f.write("\\n### Code indicators\\n")
+                      f.write(f"\n**{k}:**\n")
+                      for v in a.get(k, []): f.write(f"- `{v}`\n")
+                  f.write("\n### Code indicators\n")
                   for k, vals in a.get("code_indicators", {}).items():
-                      f.write(f"\\n**{k}**\\n")
-                      for v in vals: f.write(f"- `{v}`\\n")
-                  f.write("\\n### URLs\\n")
-                  for v in a.get("urls", []): f.write(f"- {v}\\n")
-                  f.write("\\n### Domains\\n")
-                  for v in a.get("domains", []): f.write(f"- {v}\\n")
-                  f.write("\\n")
-              f.write("\\n## Processing notes\\n")
-              for v in findings: f.write(f"- {v}\\n")
-              f.write("\\n## Limitations\\n")
-              for v in report["notes"]: f.write(f"- {v}\\n")
+                      f.write(f"\n**{k}**\n")
+                      for v in vals: f.write(f"- `{v}`\n")
+                  f.write("\n### URLs\n")
+                  for v in a.get("urls", []): f.write(f"- {v}\n")
+                  f.write("\n### Domains\n")
+                  for v in a.get("domains", []): f.write(f"- {v}\n")
+                  f.write("\n")
+              f.write("\n## Processing notes\n")
+              for v in findings: f.write(f"- {v}\n")
+              f.write("\n## Limitations\n")
+              for v in report["notes"]: f.write(f"- {v}\n")
           print(f"Archive SHA-256: {root_hash}")
           print(f"Entries: {len(inventory)}; APKs: {len(apk_reports)}")
           PY
