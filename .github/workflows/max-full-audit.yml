@@ -1,0 +1,156 @@
+name: MAX comprehensive security audit
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - ".github/workflows/max-full-audit.yml"
+      - ".github/max-full-audit-trigger.txt"
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download and verify MAX archive
+        run: |
+          set -euo pipefail
+          curl -fL --retry 4 "https://github.com/legendarkuhocu62-web/TikTokRussiaMOD/releases/download/max-zip-v1/max.zip" -o max.zip
+          sha256sum max.zip | tee archive.sha256
+          unzip -t max.zip
+      - name: Install analysis tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y jadx apktool apksigner aapt default-jdk unzip file binutils ripgrep
+          python -m pip install --upgrade pip
+          python -m pip install androguard mobsfscan semgrep
+      - name: Extract nested archives and inventory all APKs
+        run: |
+          mkdir -p extracted reports jadx-output apktool-output
+          python - <<'PY'
+          import zipfile, pathlib, hashlib, json
+          root=pathlib.Path("extracted"); root.mkdir(exist_ok=True)
+          queue=[("max.zip",pathlib.Path("max.zip"),0)]; inventory=[]; apks=[]; errors=[]
+          while queue:
+              label,path,depth=queue.pop(0)
+              if depth>8: errors.append("depth cap: "+label); continue
+              try:
+                  with zipfile.ZipFile(path) as z:
+                      bad=z.testzip()
+                      if bad: errors.append(label+" CRC error "+bad)
+                      for i in z.infolist():
+                          if i.is_dir(): continue
+                          rel=pathlib.Path(label.replace("!","_"))/i.filename
+                          inventory.append({"archive":label,"path":i.filename,"size":i.file_size})
+                          if i.file_size>500*1024*1024: errors.append("oversized: "+str(rel)); continue
+                          if i.filename.lower().endswith(".apk"):
+                              out=root/(str(len(apks)).zfill(4)+"_"+pathlib.Path(i.filename).name)
+                              out.write_bytes(z.read(i)); apks.append(str(out))
+                          elif i.filename.lower().endswith((".zip",".xapk",".apks",".jar",".aar")):
+                              out=root/(str(len(queue)).zfill(4)+"_"+pathlib.Path(i.filename).name)
+                              out.write_bytes(z.read(i)); queue.append((label+"!/"+i.filename,out,depth+1))
+              except Exception as e: errors.append(label+": "+str(e))
+          pathlib.Path("reports/inventory.json").write_text(json.dumps({"files":inventory,"apks":apks,"errors":errors},indent=2))
+          print("Inventoried",len(inventory),"files; found",len(apks),"APKs")
+          PY
+      - name: Decompile every APK with JADX and Apktool
+        run: |
+          set +e
+          while IFS= read -r apk; do
+            base="$(basename "$apk" .apk)"
+            mkdir -p "jadx-output/$base" "apktool-output/$base"
+            jadx --show-bad-code -d "jadx-output/$base" "$apk" >"reports/jadx-$base.log" 2>&1
+            echo "$?" >"reports/jadx-$base.exit"
+            apktool d -f "$apk" -o "apktool-output/$base" >"reports/apktool-$base.log" 2>&1
+            echo "$?" >"reports/apktool-$base.exit"
+            apksigner verify --verbose --print-certs "$apk" >"reports/signature-$base.txt" 2>&1
+            echo "$?" >"reports/signature-$base.exit"
+          done < <(python -c 'import json;print("\\n".join(json.load(open("reports/inventory.json"))["apks"]))')
+          true
+      - name: Static indicator and manifest analysis
+        run: |
+          python - <<'PY'
+          import pathlib,re,json,hashlib,subprocess
+          from androguard.core.apk import APK
+          inv=json.load(open("reports/inventory.json")); reports=[]
+          pats={
+           "contacts":r"ContactsContract|READ_CONTACTS|WRITE_CONTACTS",
+           "location":r"getLastKnownLocation|requestLocationUpdates|FusedLocationProvider|ACCESS_FINE_LOCATION|ACCESS_COARSE_LOCATION",
+           "microphone":r"RECORD_AUDIO|MediaRecorder|AudioRecord",
+           "camera":r"CameraManager|android\\.hardware\\.Camera|android\\.hardware\\.camera",
+           "sms":r"READ_SMS|RECEIVE_SMS|SEND_SMS|Telephony\\.Sms",
+           "call_log":r"READ_CALL_LOG|CallLog\\.Calls",
+           "accessibility":r"AccessibilityService|BIND_ACCESSIBILITY_SERVICE|performGlobalAction",
+           "screen_capture":r"MediaProjection|createScreenCaptureIntent",
+           "clipboard":r"ClipboardManager|getPrimaryClip",
+           "device_ids":r"ANDROID_ID|AdvertisingIdClient|AppSetId|OAID|IMEI|TelephonyManager",
+           "dynamic_code":r"DexClassLoader|InMemoryDexClassLoader|PathClassLoader|loadDex",
+           "native_loading":r"System\\.loadLibrary|Runtime\\.getRuntime",
+           "webview_bridge":r"addJavascriptInterface|setJavaScriptEnabled",
+           "tls_validation":r"TrustManager|HostnameVerifier|X509TrustManager|SSLContext",
+           "network":r"OkHttpClient|HttpURLConnection|Retrofit|WebSocket|Socket",
+           "overlay":r"SYSTEM_ALERT_WINDOW|TYPE_APPLICATION_OVERLAY",
+           "notification_listener":r"NotificationListenerService|BIND_NOTIFICATION_LISTENER_SERVICE",
+           "vpn_proxy":r"VpnService|ProxySelector|setProxy",
+           "evasion":r"magisk|frida|xposed|isDebuggerConnected|/su"
+          }
+          for apk in inv["apks"]:
+           p=pathlib.Path(apk); item={"file":apk,"sha256":hashlib.sha256(p.read_bytes()).hexdigest()}
+           try:
+            a=APK(str(p)); item.update(package=a.get_package(),version=a.get_androidversion_name(),version_code=a.get_androidversion_code(),min_sdk=a.get_min_sdk_version(),target_sdk=a.get_target_sdk_version(),permissions=sorted(set(a.get_permissions() or [])),activities=a.get_activities(),services=a.get_services(),receivers=a.get_receivers(),providers=a.get_providers())
+           except Exception as e: item["manifest_error"]=str(e)
+           src=pathlib.Path("jadx-output")/p.stem
+           text="\\n".join(x.read_text(errors="ignore") for x in src.rglob("*") if x.is_file() and x.suffix in (".java",".xml",".kt",".txt")) if src.exists() else ""
+           item["indicators"]={k:len(re.findall(v,text,re.I)) for k,v in pats.items() if re.search(v,text,re.I)}
+           item["urls"]=sorted(set(re.findall(r"https?://[^\\s<>\\\"']{4,300}",text,re.I)))[:1000]
+           item["domains"]=sorted(set(re.findall(r"(?<![A-Za-z0-9.-])(?:[A-Za-z0-9-]+\\.)+[A-Za-z]{2,}",text)))[:1000]
+           item["native_libs"]=[str(x) for x in (pathlib.Path("apktool-output")/p.stem).rglob("*.so")]
+           reports.append(item)
+          pathlib.Path("reports/static-findings.json").write_text(json.dumps(reports,indent=2,ensure_ascii=False))
+          with open("reports/summary.md","w") as f:
+           f.write("# MAX comprehensive static audit\\n\\n")
+           f.write("Static analysis only; indicator matches do not prove data collection or transmission.\\n")
+           for a in reports:
+            f.write("\\n## "+a["file"]+"\\n")
+            for k in ("package","version","version_code","min_sdk","target_sdk","manifest_error"): 
+             if k in a:f.write("- "+k+": "+str(a[k])+"\\n")
+            for k in ("permissions","services","receivers","providers","indicators","urls","domains","native_libs"):
+             f.write("\\n### "+k+"\\n")
+             for v in a.get(k,[]): f.write("- "+str(v)+"\\n")
+             if isinstance(a.get(k),dict):
+              for x,y in a[k].items(): f.write("- "+str(x)+": "+str(y)+"\\n")
+          PY
+      - name: Scan decompiled code and native binaries
+        run: |
+          set +e
+          mobsfscan --json --output reports/mobsfscan.json jadx-output apktool-output >reports/mobsfscan.log 2>&1
+          semgrep scan --config p/security-audit --json --output reports/semgrep.json jadx-output >reports/semgrep.log 2>&1
+          find apktool-output -name '*.so' -print0 | while IFS= read -r -d '' so; do
+            name="$(basename "$so")"
+            { file "$so"; readelf -h "$so"; strings -a "$so" | grep -Ei 'https?://|token|telemetry|analytics|location|contacts|clipboard|upload' | head -300; } >"reports/native-$name.txt" 2>&1
+          done
+          true
+      - name: Build audit report bundle
+        if: always()
+        run: |
+          cat >> reports/summary.md <<'EOF'
+          
+          ## Scope and limitations
+          - Includes archive inventory, every extracted APK, manifest/components, JADX and Apktool decompilation, signature verification, code-pattern triage, MobSFScan/Semgrep scans, and native-library string/header triage.
+          - A permission, SDK, endpoint, or API reference is not proof that the app accessed or transmitted that data.
+          - Static analysis cannot establish live network behavior, server-side behavior, or code fetched only at runtime.
+          - A separate controlled runtime/network test on a dedicated test device is required to validate actual transmissions.
+          EOF
+          tar -czf max-comprehensive-static-audit.tar.gz reports jadx-output apktool-output
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: max-comprehensive-static-audit
+          path: |
+            max-comprehensive-static-audit.tar.gz
+            reports/
+          retention-days: 30
