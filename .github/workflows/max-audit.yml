@@ -52,7 +52,7 @@ jobs:
               for b in re.findall(rb"[\x20-\x7e]{5,}", data):
                   try: out.add(b.decode("utf-8", "ignore"))
                   except Exception: pass
-              for b in re.findall(rb"(?:[\x20-\x7e]\\x00){5,}", data):
+              for b in re.findall(rb"(?:[\x20-\x7e]\x00){5,}", data):
                   try: out.add(b.decode("utf-16le", "ignore"))
                   except Exception: pass
               return out
@@ -110,7 +110,7 @@ jobs:
                   for label, pat in patterns.items():
                       hits = sorted({s[:240] for s in dex_strings if re.search(pat, s, re.I)})
                       if hits: matched[label] = hits[:30]
-                  urls = sorted(set(re.findall(r"https?://[^\s\\"'<>]{4,250}", all_text, re.I)))
+                  urls = sorted(set(re.findall(r"https?://[^\\s<>]{4,250}", all_text, re.I)))
                   domains = sorted(set(re.findall(r"(?<![A-Za-z0-9.-])(?:[A-Za-z0-9-]+\.)+[A-Za-z]{2,}(?![A-Za-z0-9.-])", all_text)))
                   item["code_indicators"] = matched
                   item["urls"] = urls[:250]
