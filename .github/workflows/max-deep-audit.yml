@@ -31,7 +31,7 @@ jobs:
       - name: Analyze DEX call references
         run: |
           cat > deep_audit.py <<'PY'
-          import zipfile, json, hashlib, re
+          import zipfile, json, hashlib, re, os
           from io import BytesIO
           from androguard.core.apk import APK
           from androguard.misc import AnalyzeAPK
@@ -41,11 +41,13 @@ jobs:
               names = [n for n in z.namelist() if n.lower().endswith('.apk')]
               for name in names:
                   data = z.read(name)
+                  apk_path = '/tmp/max-audit-input.apk'
+                  open(apk_path, 'wb').write(data)
                   item = {'file':name,'sha256':hashlib.sha256(data).hexdigest(),'size':len(data)}
                   try:
-                      apk = APK(data)
+                      apk = APK(apk_path)
                       item.update({'package':apk.get_package(),'version':apk.get_androidversion_name(),'version_code':apk.get_androidversion_code(),'permissions':sorted(set(apk.get_permissions() or []))})
-                      a, d, dx = AnalyzeAPK(data)
+                      a, d, dx = AnalyzeAPK(apk_path)
                       targets = {
                         'contacts': ('Landroid/provider/ContactsContract;', 'Landroid/content/ContentResolver;'),
                         'location': ('Landroid/location/LocationManager;', 'Lcom/google/android/gms/location/FusedLocationProviderClient;'),
