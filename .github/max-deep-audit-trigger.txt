@@ -1,2 +1,1 @@
-Run the deeper MAX static DEX call-reference audit.
-Retry after APK input fix.
+Run deeper MAX DEX call-reference audit. Triggered 2026-12-17T22:48+03:00.
