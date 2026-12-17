@@ -1,0 +1,100 @@
+name: MAX deep static security audit
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/max-deep-audit.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - name: Download MAX archive
+        run: |
+          set -euo pipefail
+          curl -fL --retry 3 'https://github.com/legendarkuhocu62-web/TikTokRussiaMOD/releases/download/max-zip-v1/max.zip' -o max.zip
+          sha256sum max.zip
+          unzip -t max.zip
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install analyzer
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install androguard
+      - name: Analyze DEX call references
+        run: |
+          cat > deep_audit.py <<'PY'
+          import zipfile, json, hashlib, re
+          from io import BytesIO
+          from androguard.core.apk import APK
+          from androguard.misc import AnalyzeAPK
+          raw = open('max.zip','rb').read()
+          out = {'archive_sha256': hashlib.sha256(raw).hexdigest(), 'apks': []}
+          with zipfile.ZipFile(BytesIO(raw)) as z:
+              names = [n for n in z.namelist() if n.lower().endswith('.apk')]
+              for name in names:
+                  data = z.read(name)
+                  item = {'file':name,'sha256':hashlib.sha256(data).hexdigest(),'size':len(data)}
+                  try:
+                      apk = APK(data)
+                      item.update({'package':apk.get_package(),'version':apk.get_androidversion_name(),'version_code':apk.get_androidversion_code(),'permissions':sorted(set(apk.get_permissions() or []))})
+                      a, d, dx = AnalyzeAPK(data)
+                      targets = {
+                        'contacts': ('Landroid/provider/ContactsContract;', 'Landroid/content/ContentResolver;'),
+                        'location': ('Landroid/location/LocationManager;', 'Lcom/google/android/gms/location/FusedLocationProviderClient;'),
+                        'microphone': ('Landroid/media/MediaRecorder;', 'Landroid/media/AudioRecord;'),
+                        'camera': ('Landroid/hardware/camera2/CameraManager;', 'Landroid/hardware/Camera;'),
+                        'clipboard': ('Landroid/content/ClipboardManager;',),
+                        'screen_capture': ('Landroid/media/projection/MediaProjectionManager;', 'Landroid/media/projection/MediaProjection;'),
+                        'analytics_network': ('Lokhttp3/Call;', 'Ljava/net/HttpURLConnection;', 'Lretrofit2/Retrofit;')
+                      }
+                      calls = {k:[] for k in targets}
+                      for m in dx.get_methods():
+                          try:
+                              for cls, meth, off in m.get_xref_to():
+                                  sig = str(meth)
+                                  for label, prefixes in targets.items():
+                                      if any(p in sig for p in prefixes):
+                                          calls[label].append({'caller_class':str(m.get_class_name()),'caller_method':str(m.get_name()),'target':sig,'offset':int(off)})
+                          except Exception:
+                              pass
+                      item['call_references'] = {k:v[:500] for k,v in calls.items() if v}
+                      item['native_libraries'] = []
+                      with zipfile.ZipFile(BytesIO(data)) as inner:
+                          item['native_libraries'] = [n for n in inner.namelist() if n.endswith('.so')]
+                      item['manifest_services'] = sorted(set(apk.get_services() or []))
+                      item['manifest_receivers'] = sorted(set(apk.get_receivers() or []))
+                      item['manifest_providers'] = sorted(set(apk.get_providers() or []))
+                  except Exception as e:
+                      item['analysis_error'] = repr(e)[:1000]
+                  out['apks'].append(item)
+          out['apk_count'] = len(out['apks'])
+          out['limitations'] = ['Static call references do not prove runtime execution or data transmission.','Reflection, obfuscation, native code and downloaded code can hide behavior.','Network endpoint strings require call-chain and runtime confirmation.']
+          open('max-deep-audit.json','w').write(json.dumps(out,indent=2,ensure_ascii=False))
+          with open('max-deep-audit.md','w') as f:
+              f.write('# MAX deep static audit\n\n')
+              f.write('Archive SHA-256: '+out['archive_sha256']+'\n\nAPK count: '+str(out['apk_count'])+'\n')
+              for x in out['apks']:
+                  f.write('\n## '+x['file']+'\n')
+                  for k in ['package','version','version_code','sha256','permissions','manifest_services','manifest_receivers','manifest_providers','native_libraries','call_references','analysis_error']:
+                      if k in x: f.write('\n### '+k+'\n```json\n'+json.dumps(x[k],indent=2,ensure_ascii=False)+'\n```\n')
+              f.write('\n## Limitations\n')
+              for x in out['limitations']: f.write('- '+x+'\n')
+          print('Deep audit finished; APKs:',out['apk_count'])
+          PY
+          python deep_audit.py
+          cat max-deep-audit.md >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload report
+        uses: actions/upload-artifact@v4
+        with:
+          name: max-deep-static-audit
+          path: |
+            max-deep-audit.md
+            max-deep-audit.json
+          retention-days: 30
