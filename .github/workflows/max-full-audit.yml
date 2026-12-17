@@ -25,7 +25,12 @@ jobs:
       - name: Install analysis tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y jadx apktool apksigner aapt default-jdk unzip file binutils ripgrep
+          sudo apt-get install -y apktool apksigner aapt default-jdk unzip file binutils ripgrep
+          curl -fL --retry 4 https://github.com/skylot/jadx/releases/download/v1.5.2/jadx-1.5.2.zip -o /tmp/jadx.zip
+          sudo mkdir -p /opt/jadx
+          sudo unzip -q /tmp/jadx.zip -d /opt/jadx
+          sudo ln -sf /opt/jadx/bin/jadx /usr/local/bin/jadx
+          jadx --version
           python -m pip install --upgrade pip
           python -m pip install androguard mobsfscan semgrep
       - name: Extract nested archives and inventory all APKs
@@ -69,7 +74,7 @@ jobs:
             echo "$?" >"reports/apktool-$base.exit"
             apksigner verify --verbose --print-certs "$apk" >"reports/signature-$base.txt" 2>&1
             echo "$?" >"reports/signature-$base.exit"
-          done < <(python -c 'import json;print("\\n".join(json.load(open("reports/inventory.json"))["apks"]))')
+          done < <(python -c 'import json;print("\n".join(json.load(open("reports/inventory.json"))["apks"]))')
           true
       - name: Static indicator and manifest analysis
         run: |
@@ -137,6 +142,7 @@ jobs:
       - name: Build audit report bundle
         if: always()
         run: |
+          mkdir -p reports
           cat >> reports/summary.md <<'EOF'
           
           ## Scope and limitations
