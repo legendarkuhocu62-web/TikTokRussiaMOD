@@ -1,0 +1,214 @@
+name: MAX static security audit
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - ".github/workflows/max-audit.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Download MAX archive from Release
+        run: |
+          set -euo pipefail
+          curl -fL --retry 3 \
+            "https://github.com/legendarkuhocu62-web/TikTokRussiaMOD/releases/download/max-zip-v1/max.zip" \
+            -o max.zip
+          sha256sum max.zip
+          unzip -t max.zip
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install Android analysis library
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install androguard
+      - name: Inspect archive, APK manifests and DEX indicators
+        run: |
+          cat > audit.py <<'PY'
+          import os, re, json, zipfile, hashlib, tempfile
+          from io import BytesIO
+          from pathlib import PurePosixPath
+          from androguard.core.apk import APK
+
+          ROOT = "max.zip"
+          MAX_DEPTH = 5
+          findings = []
+          inventory = []
+          apk_reports = []
+
+          def sha(data):
+              return hashlib.sha256(data).hexdigest()
+
+          def strings_from(data):
+              out = set()
+              for b in re.findall(rb"[\\x20-\\x7e]{5,}", data):
+                  try: out.add(b.decode("utf-8", "ignore"))
+                  except Exception: pass
+              for b in re.findall(rb"(?:[\\x20-\\x7e]\\x00){5,}", data):
+                  try: out.add(b.decode("utf-16le", "ignore"))
+                  except Exception: pass
+              return out
+
+          def inspect_apk(name, data):
+              item = {"file": name, "size": len(data), "sha256": sha(data)}
+              try:
+                  fd, path = tempfile.mkstemp(suffix=".apk")
+                  os.close(fd)
+                  with open(path, "wb") as f: f.write(data)
+                  a = APK(path)
+                  item.update({
+                      "package": a.get_package(),
+                      "version_name": a.get_androidversion_name(),
+                      "version_code": a.get_androidversion_code(),
+                      "min_sdk": a.get_min_sdk_version(),
+                      "target_sdk": a.get_target_sdk_version(),
+                      "permissions": sorted(set(a.get_permissions() or [])),
+                      "activities": sorted(set(a.get_activities() or [])),
+                      "services": sorted(set(a.get_services() or [])),
+                      "receivers": sorted(set(a.get_receivers() or [])),
+                      "providers": sorted(set(a.get_providers() or [])),
+                  })
+                  if not a.is_signed():
+                      item["signature_status"] = "APK parser reports unsigned"
+                  else:
+                      item["signature_status"] = "signature material detected; cryptographic verification not performed"
+                  item["manifest_parse"] = "success"
+                  dex_strings = set()
+                  for dex in (a.get_all_dex() or []):
+                      dex_strings.update(strings_from(dex))
+                  # Scan all APK entries too, including native libraries and assets.
+                  with zipfile.ZipFile(BytesIO(data)) as z:
+                      for n in z.namelist():
+                          if n.endswith((".dex", ".so")):
+                              try: dex_strings.update(strings_from(z.read(n)))
+                              except Exception: pass
+                  patterns = {
+                      "contacts_api": r"ContactsContract|READ_CONTACTS|WRITE_CONTACTS|contactsSync|ContactsProvider",
+                      "location_api": r"getLastKnownLocation|requestLocationUpdates|FusedLocationProvider|ACCESS_FINE_LOCATION|ACCESS_COARSE_LOCATION|liveLocation",
+                      "microphone_api": r"RECORD_AUDIO|MediaRecorder|AudioRecord|getUserMedia",
+                      "camera_api": r"android\\.hardware\\.Camera|Camera2|CAMERA|VideoCapturer",
+                      "accessibility_api": r"BIND_ACCESSIBILITY_SERVICE|AccessibilityService",
+                      "sms_api": r"READ_SMS|RECEIVE_SMS|SEND_SMS|Telephony\\.Sms",
+                      "call_log_api": r"READ_CALL_LOG|WRITE_CALL_LOG|CallLog\\.Calls",
+                      "screen_capture_api": r"MediaProjection|createScreenCaptureIntent",
+                      "clipboard_api": r"ClipboardManager|getPrimaryClip",
+                      "device_identifiers": r"ANDROID_ID|AdvertisingIdClient|AppSetId|OAID|IMEI|TelephonyManager",
+                      "dynamic_code_loading": r"DexClassLoader|PathClassLoader|InMemoryDexClassLoader|System\\.loadLibrary",
+                      "webview_bridge": r"addJavascriptInterface|setJavaScriptEnabled",
+                      "root_or_debug_checks": r"su\\.bin|magisk|Frida|Xposed|isDebuggerConnected",
+                  }
+                  matched = {}
+                  all_text = "\\n".join(dex_strings)
+                  for label, pat in patterns.items():
+                      hits = sorted({s[:240] for s in dex_strings if re.search(pat, s, re.I)})
+                      if hits: matched[label] = hits[:30]
+                  urls = sorted(set(re.findall(r"https?://[^\\s\\\"'<>]{4,250}", all_text, re.I)))
+                  domains = sorted(set(re.findall(r"(?<![A-Za-z0-9.-])(?:[A-Za-z0-9-]+\\.)+[A-Za-z]{2,}(?![A-Za-z0-9.-])", all_text)))
+                  item["code_indicators"] = matched
+                  item["urls"] = urls[:250]
+                  item["domains"] = domains[:300]
+                  apk_reports.append(item)
+                  findings.append(f"APK parsed: {name} ({item.get('package') or 'package unknown'})")
+                  if matched:
+                      findings.append(f"Code indicators in {name}: " + ", ".join(matched.keys()))
+                  os.unlink(path)
+              except Exception as e:
+                  item["manifest_parse"] = "failed"
+                  item["error"] = str(e)[:500]
+                  apk_reports.append(item)
+                  findings.append(f"Could not fully parse APK {name}: {str(e)[:250]}")
+
+          def walk_zip(data, prefix="", depth=0):
+              if depth > MAX_DEPTH:
+                  findings.append(f"Nested archive depth limit reached at {prefix}")
+                  return
+              try:
+                  z = zipfile.ZipFile(BytesIO(data))
+                  bad = z.testzip()
+                  if bad: findings.append(f"CRC error in {prefix}: {bad}")
+                  for info in z.infolist():
+                      if info.is_dir(): continue
+                      name = f"{prefix}!/{info.filename}" if prefix else info.filename
+                      inventory.append({"file": name, "size": info.file_size})
+                      if info.file_size > 250 * 1024 * 1024:
+                          findings.append(f"Skipped unusually large entry: {name} ({info.file_size} bytes)")
+                          continue
+                      if info.filename.lower().endswith(".apk"):
+                          inspect_apk(name, z.read(info))
+                      elif info.filename.lower().endswith((".zip", ".jar", ".aar")):
+                          walk_zip(z.read(info), name, depth + 1)
+              except Exception as e:
+                  findings.append(f"Archive read error at {prefix or 'root'}: {str(e)[:250]}")
+
+          with open(ROOT, "rb") as f: archive = f.read()
+          root_hash = sha(archive)
+          walk_zip(archive)
+
+          report = {
+              "archive": ROOT,
+              "archive_size": len(archive),
+              "archive_sha256": root_hash,
+              "entries": inventory,
+              "apk_count": len(apk_reports),
+              "apks": apk_reports,
+              "notes": [
+                  "Static analysis only; no APK was executed.",
+                  "A permission or code/API reference does not prove that data was collected or transmitted.",
+                  "String-based indicators can miss obfuscated or dynamically downloaded code.",
+                  "Signature material detection is not equivalent to cryptographic signature verification.",
+                  "Network endpoints extracted from strings may be unused, third-party SDK endpoints, or test values."
+              ],
+              "processing_findings": findings
+          }
+          with open("max-audit.json", "w") as f: json.dump(report, f, indent=2, ensure_ascii=False)
+          with open("max-audit.md", "w") as f:
+              f.write("# MAX static security audit\\n\\n")
+              f.write(f"- Archive SHA-256: `{root_hash}`\\n")
+              f.write(f"- Archive size: {len(archive)} bytes\\n")
+              f.write(f"- Files inventoried: {len(inventory)}\\n")
+              f.write(f"- APK files found: {len(apk_reports)}\\n\\n")
+              f.write("> Static analysis only. Findings are indicators, not proof of spying or data exfiltration.\\n\\n")
+              for i, a in enumerate(apk_reports, 1):
+                  f.write(f"## APK {i}: {a['file']}\\n\\n")
+                  for k in ("package","version_name","version_code","min_sdk","target_sdk","signature_status","manifest_parse"):
+                      if k in a: f.write(f"- {k}: {a[k]}\\n")
+                  f.write("\\n### Permissions\\n")
+                  for p in a.get("permissions", []): f.write(f"- `{p}`\\n")
+                  f.write("\\n### Components\\n")
+                  for k in ("activities","services","receivers","providers"):
+                      f.write(f"\\n**{k}:**\\n")
+                      for v in a.get(k, []): f.write(f"- `{v}`\\n")
+                  f.write("\\n### Code indicators\\n")
+                  for k, vals in a.get("code_indicators", {}).items():
+                      f.write(f"\\n**{k}**\\n")
+                      for v in vals: f.write(f"- `{v}`\\n")
+                  f.write("\\n### URLs\\n")
+                  for v in a.get("urls", []): f.write(f"- {v}\\n")
+                  f.write("\\n### Domains\\n")
+                  for v in a.get("domains", []): f.write(f"- {v}\\n")
+                  f.write("\\n")
+              f.write("\\n## Processing notes\\n")
+              for v in findings: f.write(f"- {v}\\n")
+              f.write("\\n## Limitations\\n")
+              for v in report["notes"]: f.write(f"- {v}\\n")
+          print(f"Archive SHA-256: {root_hash}")
+          print(f"Entries: {len(inventory)}; APKs: {len(apk_reports)}")
+          PY
+          python audit.py
+          cat max-audit.md >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload audit report
+        uses: actions/upload-artifact@v4
+        with:
+          name: max-static-audit-report
+          path: |
+            max-audit.md
+            max-audit.json
+          retention-days: 30
